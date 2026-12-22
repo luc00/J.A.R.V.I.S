@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } fr
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { Calendar, Clock, Lightbulb, Minus, Network, Printer, RotateCcw, X } from 'lucide-react';
 import AgendaWindow from './components/AgendaWindow';
+import AssistantDrawer from './components/AssistantDrawer';
 import AuthLock from './components/AuthLock';
 import BrainSourcesWindow from './components/BrainSourcesWindow';
 import BrowserWindow from './components/BrowserWindow';
 import CadWindow from './components/CadWindow';
 import CallAlertOverlay from './components/CallAlertOverlay';
-import ChatModule from './components/ChatModule';
 import ConfirmationPopup from './components/ConfirmationPopup';
 import KasaWindow from './components/KasaWindow';
 import MemoryPrompt from './components/MemoryPrompt';
@@ -18,7 +18,6 @@ import ReportWindow, {
   type PhoneCallFeedback,
 } from './components/ReportWindow';
 import SettingsWindow from './components/SettingsWindow';
-import SubtitleBar from './components/SubtitleBar';
 import ToolsModule from './components/ToolsModule';
 import TopAudioBar from './components/TopAudioBar';
 import {
@@ -208,7 +207,7 @@ function computeInitialPositions(w: number, h: number): Record<WindowId, Positio
   return {
     visualizer: { x: cx, y: vizCenterY },
     chat: { x: cx, y: chatCenterY },
-    tools: { x: cx, y: h - 38 },
+    tools: { x: cx, y: Math.max(120, h - 98) },
     video: { x: w - 180, y: h - 140 },
     cad: { x: isNarrow ? cx : Math.min(w - 245, cx + 470), y: Math.max(270, h * 0.48) },
     browser: { x: isNarrow ? cx : Math.max(265, cx - 450), y: Math.max(270, h * 0.48) },
@@ -274,6 +273,8 @@ export default function App() {
   const [showSourcesWindow, setShowSourcesWindow] = useState<boolean>(false);
   const [showAgendaWindow, setShowAgendaWindow] = useState<boolean>(false);
   const [showReportsWindow, setShowReportsWindow] = useState<boolean>(false);
+  const [showChatDrawer, setShowChatDrawer] = useState<boolean>(false);
+  const [lastSeenMessageCount, setLastSeenMessageCount] = useState<number>(initial.messages.length);
   const [showMemoryPrompt, setShowMemoryPrompt] = useState<boolean>(false);
   const [isMinimizedHud, setIsMinimizedHud] = useState<boolean>(false);
 
@@ -1375,11 +1376,23 @@ export default function App() {
     }));
   };
 
-  const chatWidth = Math.min(640, Math.max(308, viewport.w - 24));
-  const chatHeight = 126;
   const lastUserMessage = [...messages].reverse().find((m) => m.sender === 'USER')?.text || '';
   const lastAdaMessage = [...messages].reverse().find((m) => m.sender === 'ADA')?.text || '';
-  const subtitleBottomPx = isMinimizedHud ? 78 : Math.max(216, Math.round(viewport.h - (positions.chat.y - chatHeight / 2) + 8));
+  const unreadChatCount = showChatDrawer ? 0 : Math.max(0, messages.length - lastSeenMessageCount);
+
+  const toggleChatDrawer = useCallback(() => {
+    setShowChatDrawer((prev) => {
+      const next = !prev;
+      if (next) setLastSeenMessageCount(messages.length);
+      return next;
+    });
+  }, [messages.length]);
+
+  useEffect(() => {
+    if (showChatDrawer) {
+      setLastSeenMessageCount(messages.length);
+    }
+  }, [messages.length, showChatDrawer]);
 
   return (
     <div className="h-screen w-screen bg-white text-slate-900 font-mono overflow-hidden flex flex-col relative selection:bg-sky-100 selection:text-slate-900">
@@ -1535,25 +1548,9 @@ export default function App() {
           />
         </div>
 
-        {/* Live Subtitles Strip (compact, sitting just above ChatModule) */}
-        {!isMinimizedHud && (
-          <SubtitleBar
-            visible={subtitlesEnabled}
-            userText={lastUserMessage}
-            adaText={lastAdaMessage}
-            isListening={isConnected && !isMuted}
-            isSpeaking={liveVoice.isSpeaking}
-            isThinking={isChatBusy}
-            ttsEnabled={ttsEnabled}
-            onToggleTts={() => setTtsEnabled((v) => !v)}
-            onClose={() => setSubtitlesEnabled(false)}
-            bottomPx={subtitleBottomPx}
-          />
-        )}
-
         {/* Camera Feed PiP */}
         {isVideoOn && (
-          <div className="fixed bottom-20 right-4 z-40 border border-slate-300 rounded-xl overflow-hidden shadow-lg w-56 sm:w-72 aspect-video bg-white">
+          <div className="fixed bottom-20 left-4 z-40 border border-slate-300 rounded-xl overflow-hidden shadow-lg w-56 sm:w-72 aspect-video bg-white">
             <video ref={videoRef} autoPlay muted playsInline className="hidden" />
             <div className="absolute top-1.5 left-1.5 text-[10px] text-slate-900 bg-white/90 px-2 py-0.5 rounded border border-slate-200 z-10 font-bold tracking-wider">
               CAM_01 {isHandTrackingEnabled ? '• HAND' : ''}
@@ -1562,23 +1559,25 @@ export default function App() {
           </div>
         )}
 
-        {/* Chat Module */}
-        {!isMinimizedHud && (
-          <ChatModule
-            messages={messages}
-            inputValue={inputValue}
-            setInputValue={setInputValue}
-            onSend={handleSendCommand}
-            isBusy={isChatBusy}
-            isModularMode={isModularMode}
-            activeDragElement={activeDragElement}
-            position={positions.chat}
-            width={chatWidth}
-            height={chatHeight}
-            onMouseDown={(e) => startDrag(e, 'chat')}
-            zIndex={getZIndex('chat')}
-          />
-        )}
+        {/* Collapsible Side Drawer for Live Subtitles & Command Console */}
+        <AssistantDrawer
+          open={showChatDrawer}
+          messages={messages}
+          inputValue={inputValue}
+          setInputValue={setInputValue}
+          onSend={handleSendCommand}
+          isBusy={isChatBusy}
+          subtitlesEnabled={subtitlesEnabled}
+          onToggleSubtitles={() => setSubtitlesEnabled((v) => !v)}
+          userSubtitle={lastUserMessage}
+          adaSubtitle={lastAdaMessage}
+          isListening={isConnected && !isMuted}
+          isSpeaking={liveVoice.isSpeaking}
+          ttsEnabled={ttsEnabled}
+          onToggleTts={() => setTtsEnabled((v) => !v)}
+          onToggleOpen={toggleChatDrawer}
+          unreadCount={unreadChatCount}
+        />
 
         {/* Draggable Modular Windows */}
         {!isMinimizedHud && showCadWindow && (
@@ -1789,7 +1788,7 @@ export default function App() {
           showSourcesWindow={showSourcesWindow}
           showAgendaWindow={showAgendaWindow}
           showReportsWindow={showReportsWindow}
-          subtitlesEnabled={subtitlesEnabled}
+          subtitlesEnabled={showChatDrawer}
           isModularMode={isModularMode}
           activeDragElement={activeDragElement}
           position={positions.tools}
@@ -1816,7 +1815,10 @@ export default function App() {
           onToggleKasa={() => {
             setShowKasaWindow((v) => {
               const next = !v;
-              if (next) bringToFront('kasa');
+              if (next) {
+                bringToFront('kasa');
+                setShowChatDrawer(false);
+              }
               return next;
             });
           }}
@@ -1830,7 +1832,10 @@ export default function App() {
           onToggleCad={() => {
             setShowCadWindow((v) => {
               const next = !v;
-              if (next) bringToFront('cad');
+              if (next) {
+                bringToFront('cad');
+                setShowChatDrawer(false);
+              }
               return next;
             });
           }}
@@ -1851,18 +1856,24 @@ export default function App() {
           onToggleAgenda={() => {
             setShowAgendaWindow((v) => {
               const next = !v;
-              if (next) bringToFront('agenda');
+              if (next) {
+                bringToFront('agenda');
+                setShowChatDrawer(false);
+              }
               return next;
             });
           }}
           onToggleReports={() => {
             setShowReportsWindow((v) => {
               const next = !v;
-              if (next) bringToFront('reports');
+              if (next) {
+                bringToFront('reports');
+                setShowChatDrawer(false);
+              }
               return next;
             });
           }}
-          onToggleSubtitles={() => setSubtitlesEnabled((v) => !v)}
+          onToggleSubtitles={toggleChatDrawer}
         />
       </main>
 

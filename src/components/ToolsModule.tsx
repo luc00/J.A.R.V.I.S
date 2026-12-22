@@ -6,13 +6,13 @@ import {
   Globe,
   Hand,
   Lightbulb,
+  MessageSquareText,
   Mic,
   MicOff,
   Network,
   Power,
   Printer,
   Settings,
-  Subtitles,
   Video,
   VideoOff,
 } from 'lucide-react';
@@ -293,16 +293,16 @@ export default function ToolsModule({
         <button
           type="button"
           onClick={onToggleSubtitles}
-          aria-label={subtitlesEnabled ? 'Nascondi sottotitoli' : 'Mostra sottotitoli'}
+          aria-label={subtitlesEnabled ? 'Chiudi barra chat e sottotitoli' : 'Apri barra chat e sottotitoli'}
           aria-pressed={subtitlesEnabled}
-          title="Sottotitoli Live"
+          title="Chat & Sottotitoli"
           className={`p-2 sm:p-2.5 rounded-full border transition-all duration-150 cursor-pointer ${
             subtitlesEnabled
               ? 'border-sky-500 bg-sky-50 text-sky-700 hover:bg-sky-100'
               : idleBtn
           }`}
         >
-          <Subtitles size={18} />
+          <MessageSquareText size={18} />
         </button>
       </div>
     </nav>
