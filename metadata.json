@@ -1,0 +1,6 @@
+{
+  "name": "A.D.A V2",
+  "description": "Advanced Design Assistant V2 — multimodal AI desktop-style web interface with live voice, 3D parametric CAD engine, web agent, smart home control, 3D printer pipeline, and hand gesture tracking.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

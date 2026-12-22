@@ -1,0 +1,1973 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { Calendar, Clock, Lightbulb, Minus, Network, Printer, RotateCcw, X } from 'lucide-react';
+import AgendaWindow from './components/AgendaWindow';
+import AuthLock from './components/AuthLock';
+import BrainSourcesWindow from './components/BrainSourcesWindow';
+import BrowserWindow from './components/BrowserWindow';
+import CadWindow from './components/CadWindow';
+import CallAlertOverlay from './components/CallAlertOverlay';
+import ChatModule from './components/ChatModule';
+import ConfirmationPopup from './components/ConfirmationPopup';
+import KasaWindow from './components/KasaWindow';
+import MemoryPrompt from './components/MemoryPrompt';
+import NeuralBrain3D from './components/NeuralBrain3D';
+import PrinterWindow from './components/PrinterWindow';
+import ReportWindow, {
+  type PhoneBridgeStatus,
+  type PhoneCallFeedback,
+} from './components/ReportWindow';
+import SettingsWindow from './components/SettingsWindow';
+import SubtitleBar from './components/SubtitleBar';
+import ToolsModule from './components/ToolsModule';
+import TopAudioBar from './components/TopAudioBar';
+import {
+  DEFAULT_STARTER_APPOINTMENTS,
+  DEFAULT_STARTER_TASKS,
+  formatAppointmentBriefing,
+  generateExecutiveReport,
+  getNextAppointment,
+  hasAppointmentConflict,
+  type Appointment,
+  type BusinessTask,
+  type PhoneCallEvent,
+  type TaskPriority,
+} from './features/jarvis_abilities/businessLogic';
+import { LoopGuard } from './features/jarvis_abilities/loopguard';
+import { classifyAction } from './features/jarvis_abilities/safety';
+import {
+  buildBrainContextSummary,
+  DEFAULT_STARTER_SOURCES,
+  MAX_BRAIN_NODES,
+  searchAuthorizedSources,
+  type BrainSourceNode,
+} from './features/jarvis_abilities/secondbrain';
+import { useLiveVoice } from './hooks/useLiveVoice';
+import { isValidE164, normalizePhoneNumber } from './utils/phoneBridge';
+import {
+  CALM_MALE_TTS_CONFIG,
+  DEFAULT_LIVE_VOICE,
+  isAllowedLiveVoice,
+  pickBestItalianMaleVoice,
+  type LiveVoiceOption,
+} from './utils/voiceSelector';
+import type {
+  AdaSettings,
+  BrowserState,
+  CadRetryInfo,
+  CadSpec,
+  ChatMessage,
+  ConfirmationRequest,
+  KasaDevice,
+  PendingToolExecution,
+  Position,
+  PrinterDevice,
+  ProjectRecord,
+  SlicingProgress,
+  ToolId,
+  WindowId,
+} from './types/ada';
+import {
+  bringsWindowToFront,
+  clampBrightness,
+  clampHue,
+  colorNameToHsv,
+  DEFAULT_KASA_DEVICES,
+  DEFAULT_PRINTERS,
+  DEFAULT_SETTINGS,
+  formatClockTime,
+  formatMemoryTranscript,
+  requiresConfirmation,
+  sanitizeProjectName,
+} from './utils/adaState';
+import { DEFAULT_CAD_SPEC, sanitizeCadSpec } from './utils/cadBuilder';
+
+const STORAGE_KEY = 'ada_v2_workspace_state_v1';
+
+interface SavedWorkspace {
+  settings: AdaSettings;
+  projects: Record<string, ProjectRecord>;
+  currentProject: string;
+  kasaDevices: KasaDevice[];
+  printers: PrinterDevice[];
+  messages: ChatMessage[];
+  brainSources?: BrainSourceNode[];
+  appointments?: Appointment[];
+  businessTasks?: BusinessTask[];
+  callLogs?: PhoneCallEvent[];
+  userPhoneNumber?: string;
+  subtitlesEnabled?: boolean;
+  ttsEnabled?: boolean;
+}
+
+function makeDefaultProject(name: string): ProjectRecord {
+  return {
+    name,
+    createdAt: new Date().toISOString(),
+    files: [
+      {
+        path: 'README.md',
+        content: `# ${name.toUpperCase()}\nJ.A.R.V.I.S workspace project initialized.\n`,
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+    memories: [],
+    cadSpec: DEFAULT_CAD_SPEC,
+  };
+}
+
+function loadWorkspace(): SavedWorkspace {
+  const fallback: SavedWorkspace = {
+    settings: DEFAULT_SETTINGS,
+    projects: { default: makeDefaultProject('default') },
+    currentProject: 'default',
+    kasaDevices: DEFAULT_KASA_DEVICES,
+    printers: DEFAULT_PRINTERS,
+    brainSources: DEFAULT_STARTER_SOURCES,
+    appointments: DEFAULT_STARTER_APPOINTMENTS,
+    businessTasks: DEFAULT_STARTER_TASKS,
+    callLogs: [],
+    userPhoneNumber: '+393292450020',
+    subtitlesEnabled: true,
+    ttsEnabled: false,
+    messages: [
+      {
+        id: 'boot-1',
+        sender: 'ADA',
+        text: 'J.A.R.V.I.S online. La rete neurale, le fonti autorizzate, l’agenda, i resoconti e i sottotitoli live sono pronti.',
+        time: formatClockTime(),
+      },
+    ],
+  };
+
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<SavedWorkspace>;
+    const projects =
+      parsed.projects && Object.keys(parsed.projects).length > 0
+        ? parsed.projects
+        : fallback.projects;
+    const currentProject =
+      parsed.currentProject && projects[parsed.currentProject]
+        ? parsed.currentProject
+        : Object.keys(projects)[0];
+
+    return {
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ...(parsed.settings || {}),
+        tool_permissions: {
+          ...DEFAULT_SETTINGS.tool_permissions,
+          ...(parsed.settings?.tool_permissions || {}),
+        },
+      },
+      projects,
+      currentProject,
+      kasaDevices: Array.isArray(parsed.kasaDevices) && parsed.kasaDevices.length > 0 ? parsed.kasaDevices : DEFAULT_KASA_DEVICES,
+      printers: Array.isArray(parsed.printers) && parsed.printers.length > 0 ? parsed.printers : DEFAULT_PRINTERS,
+      messages:
+        Array.isArray(parsed.messages) && parsed.messages.length > 0
+          ? parsed.messages.map((m) =>
+              m.id === 'boot-1' && m.text.includes('A.D.A')
+                ? {
+                    ...m,
+                    text: 'J.A.R.V.I.S online. La rete neurale, le fonti autorizzate, l’agenda, i resoconti e i sottotitoli live sono pronti.',
+                  }
+                : m
+            )
+          : fallback.messages,
+      brainSources:
+        Array.isArray(parsed.brainSources) && parsed.brainSources.length > 0
+          ? parsed.brainSources
+          : DEFAULT_STARTER_SOURCES,
+      appointments: Array.isArray(parsed.appointments)
+        ? parsed.appointments
+        : DEFAULT_STARTER_APPOINTMENTS,
+      businessTasks: Array.isArray(parsed.businessTasks)
+        ? parsed.businessTasks
+        : DEFAULT_STARTER_TASKS,
+      callLogs: Array.isArray(parsed.callLogs) ? parsed.callLogs : [],
+      userPhoneNumber:
+        typeof parsed.userPhoneNumber === 'string' && parsed.userPhoneNumber.trim().length > 0
+          ? parsed.userPhoneNumber
+          : '+393292450020',
+      subtitlesEnabled: typeof parsed.subtitlesEnabled === 'boolean' ? parsed.subtitlesEnabled : true,
+      ttsEnabled: typeof parsed.ttsEnabled === 'boolean' ? parsed.ttsEnabled : false,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function computeInitialPositions(w: number, h: number): Record<WindowId, Position> {
+  const cx = w / 2;
+  const isNarrow = w < 720;
+  const vizCenterY = h / 2;
+  const chatCenterY = isNarrow ? h - 144 : h - 146;
+  return {
+    visualizer: { x: cx, y: vizCenterY },
+    chat: { x: cx, y: chatCenterY },
+    tools: { x: cx, y: h - 38 },
+    video: { x: w - 180, y: h - 140 },
+    cad: { x: isNarrow ? cx : Math.min(w - 245, cx + 470), y: Math.max(270, h * 0.48) },
+    browser: { x: isNarrow ? cx : Math.max(265, cx - 450), y: Math.max(270, h * 0.48) },
+    kasa: { x: isNarrow ? cx : Math.min(w - 175, cx + 520), y: Math.max(255, h * 0.32) },
+    printer: { x: isNarrow ? cx : Math.max(205, cx - 500), y: Math.max(265, h * 0.33) },
+    sources: { x: isNarrow ? cx : Math.max(212, cx - 510), y: Math.max(305, h * 0.42) },
+    agenda: { x: isNarrow ? cx : Math.min(w - 205, cx + 510), y: Math.max(280, h * 0.35) },
+    reports: { x: isNarrow ? cx : Math.min(w - 215, cx + 500), y: Math.max(370, h * 0.52) },
+  };
+}
+
+export default function App() {
+  const initialRef = useRef<SavedWorkspace | null>(null);
+  if (!initialRef.current) initialRef.current = loadWorkspace();
+  const initial = initialRef.current;
+
+  const [settings, setSettings] = useState<AdaSettings>(initial.settings);
+  const [projects, setProjects] = useState<Record<string, ProjectRecord>>(initial.projects);
+  const [currentProject, setCurrentProject] = useState<string>(initial.currentProject);
+  const [kasaDevices, setKasaDevices] = useState<KasaDevice[]>(initial.kasaDevices);
+  const [printers, setPrinters] = useState<PrinterDevice[]>(initial.printers);
+  const [messages, setMessages] = useState<ChatMessage[]>(initial.messages);
+  const [brainSources, setBrainSources] = useState<BrainSourceNode[]>(
+    initial.brainSources ?? DEFAULT_STARTER_SOURCES
+  );
+  const [appointments, setAppointments] = useState<Appointment[]>(
+    initial.appointments ?? DEFAULT_STARTER_APPOINTMENTS
+  );
+  const [businessTasks, setBusinessTasks] = useState<BusinessTask[]>(
+    initial.businessTasks ?? DEFAULT_STARTER_TASKS
+  );
+  const [callLogs, setCallLogs] = useState<PhoneCallEvent[]>(initial.callLogs ?? []);
+  const [userPhoneNumber, setUserPhoneNumber] = useState<string>(
+    initial.userPhoneNumber && initial.userPhoneNumber.trim().length > 0
+      ? initial.userPhoneNumber
+      : '+393292450020'
+  );
+  const [phoneBridgeStatus, setPhoneBridgeStatus] = useState<PhoneBridgeStatus>({
+    checking: true,
+    configured: false,
+    fromNumberMasked: null,
+  });
+  const [phoneCallFeedback, setPhoneCallFeedback] = useState<PhoneCallFeedback | null>(null);
+  const [isCallingPhone, setIsCallingPhone] = useState<boolean>(false);
+  const [activeCall, setActiveCall] = useState<PhoneCallEvent | null>(null);
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState<boolean>(initial.subtitlesEnabled ?? true);
+  const [ttsEnabled, setTtsEnabled] = useState<boolean>(initial.ttsEnabled ?? false);
+  const [activeNodeIds, setActiveNodeIds] = useState<string[]>([]);
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+
+  const [isLocked, setIsLocked] = useState<boolean>(initial.settings.face_auth_enabled);
+  const [isConnected, setIsConnected] = useState<boolean>(true);
+  const [isMuted, setIsMuted] = useState<boolean>(true);
+  const [isVideoOn, setIsVideoOn] = useState<boolean>(false);
+  const [isHandTrackingEnabled, setIsHandTrackingEnabled] = useState<boolean>(false);
+  const [isModularMode, setIsModularMode] = useState<boolean>(false);
+
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [showKasaWindow, setShowKasaWindow] = useState<boolean>(false);
+  const [showPrinterWindow, setShowPrinterWindow] = useState<boolean>(false);
+  const [showCadWindow, setShowCadWindow] = useState<boolean>(false);
+  const [showBrowserWindow, setShowBrowserWindow] = useState<boolean>(false);
+  const [showSourcesWindow, setShowSourcesWindow] = useState<boolean>(false);
+  const [showAgendaWindow, setShowAgendaWindow] = useState<boolean>(false);
+  const [showReportsWindow, setShowReportsWindow] = useState<boolean>(false);
+  const [showMemoryPrompt, setShowMemoryPrompt] = useState<boolean>(false);
+  const [isMinimizedHud, setIsMinimizedHud] = useState<boolean>(false);
+
+  const [inputValue, setInputValue] = useState<string>('');
+  const [isChatBusy, setIsChatBusy] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<Date>(() => new Date());
+
+  // CAD state
+  const activeProject = projects[currentProject] ?? projects.default ?? makeDefaultProject('default');
+  const [cadGenerating, setCadGenerating] = useState<boolean>(false);
+  const [cadThoughts, setCadThoughts] = useState<string[]>([]);
+  const [cadError, setCadError] = useState<string | null>(null);
+  const [cadRetryInfo, setCadRetryInfo] = useState<CadRetryInfo>({
+    attempt: 1,
+    maxAttempts: 3,
+    error: null,
+  });
+
+  // Web Agent state
+  const [browserState, setBrowserState] = useState<BrowserState>({
+    query: '',
+    summary: '',
+    sources: [],
+    logs: [],
+    loading: false,
+    error: null,
+  });
+
+  // 3D Printer slicing pipeline state
+  const [slicingProgress, setSlicingProgress] = useState<SlicingProgress>({
+    percent: 0,
+    message: '',
+    active: false,
+    stage: 'idle',
+  });
+
+  // Tool confirmation modal state
+  const [confirmationRequest, setConfirmationRequest] = useState<ConfirmationRequest | null>(null);
+  const pendingResolverRef = useRef<((approved: boolean) => void) | null>(null);
+
+  // Media devices
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [speakerDevices, setSpeakerDevices] = useState<MediaDeviceInfo[]>([]);
+  const [webcamDevices, setWebcamDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState(() => localStorage.getItem('selectedMicId') || '');
+  const [selectedSpeakerId, setSelectedSpeakerId] = useState(() => localStorage.getItem('selectedSpeakerId') || '');
+  const [selectedWebcamId, setSelectedWebcamId] = useState(() => localStorage.getItem('selectedWebcamId') || '');
+  const [selectedLiveVoice, setSelectedLiveVoice] = useState<LiveVoiceOption['id']>(() => {
+    const saved = localStorage.getItem('jarvisLiveVoice');
+    return isAllowedLiveVoice(saved) ? saved : DEFAULT_LIVE_VOICE;
+  });
+
+  // Hand tracking & camera
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const handCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const handLandmarkerRef = useRef<HandLandmarker | null>(null);
+  const [fps, setFps] = useState<number>(0);
+  const [cursorPos, setCursorPos] = useState<Position>({ x: 0, y: 0 });
+  const [isPinching, setIsPinching] = useState<boolean>(false);
+
+  // Layout & Dragging
+  const [viewport, setViewport] = useState<{ w: number; h: number }>(() => ({
+    w: window.innerWidth,
+    h: window.innerHeight,
+  }));
+  const [positions, setPositions] = useState<Record<WindowId, Position>>(() =>
+    computeInitialPositions(window.innerWidth, window.innerHeight)
+  );
+  const [zOrder, setZOrder] = useState<string[]>([
+    'visualizer',
+    'chat',
+    'tools',
+    'video',
+    'cad',
+    'browser',
+    'kasa',
+    'printer',
+    'sources',
+    'agenda',
+    'reports',
+  ]);
+  const [activeDragElement, setActiveDragElement] = useState<WindowId | null>(null);
+  const dragOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const slicerTimerRef = useRef<number | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+  const loopGuardRef = useRef<LoopGuard>(new LoopGuard({ maxRepeats: 3, windowMs: 25_000 }));
+
+  const pulseNodes = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    setActiveNodeIds(ids);
+    if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => {
+      setActiveNodeIds([]);
+    }, 3600);
+  }, []);
+
+  const speakText = useCallback(
+    (text: string, force = false) => {
+      if (!force && !ttsEnabled) return;
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      const runSpeak = () => {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(text);
+          const voices = window.speechSynthesis.getVoices();
+          const chosen = pickBestItalianMaleVoice(voices);
+          if (chosen) utter.voice = chosen;
+          utter.lang = chosen?.lang || CALM_MALE_TTS_CONFIG.lang;
+          utter.rate = CALM_MALE_TTS_CONFIG.rate;
+          utter.pitch = CALM_MALE_TTS_CONFIG.pitch;
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // Speech synthesis unavailable
+        }
+      };
+
+      const existing = window.speechSynthesis.getVoices();
+      if (existing.length > 0) {
+        runSpeak();
+      } else {
+        window.speechSynthesis.addEventListener('voiceschanged', runSpeak, { once: true });
+      }
+    },
+    [ttsEnabled]
+  );
+
+  // Persist workspace to localStorage
+  useEffect(() => {
+    try {
+      const payload: SavedWorkspace = {
+        settings,
+        projects,
+        currentProject,
+        kasaDevices,
+        printers,
+        messages: messages.slice(-60),
+        brainSources,
+        appointments,
+        businessTasks,
+        callLogs: callLogs.slice(0, 30),
+        userPhoneNumber,
+        subtitlesEnabled,
+        ttsEnabled,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [
+    settings,
+    projects,
+    currentProject,
+    kasaDevices,
+    printers,
+    messages,
+    brainSources,
+    appointments,
+    businessTasks,
+    callLogs,
+    userPhoneNumber,
+    subtitlesEnabled,
+    ttsEnabled,
+  ]);
+
+  // Clock tick
+  useEffect(() => {
+    const id = window.setInterval(() => setCurrentTime(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Responsive resize recentering
+  useEffect(() => {
+    const onResize = () => {
+      const nw = window.innerWidth;
+      const nh = window.innerHeight;
+      setViewport({ w: nw, h: nh });
+      setPositions(computeInitialPositions(nw, nh));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Enumerate A/V devices
+  useEffect(() => {
+    navigator.mediaDevices
+      ?.enumerateDevices()
+      .then((list) => {
+        setMicDevices(list.filter((d) => d.kind === 'audioinput'));
+        setSpeakerDevices(list.filter((d) => d.kind === 'audiooutput'));
+        setWebcamDevices(list.filter((d) => d.kind === 'videoinput'));
+      })
+      .catch(() => {});
+  }, []);
+
+  const appendMessage = useCallback(
+    (sender: ChatMessage['sender'], text: string, options?: { toolCall?: string; error?: boolean }) => {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          sender,
+          text,
+          time: formatClockTime(),
+          toolCall: options?.toolCall,
+          error: options?.error,
+        },
+      ]);
+    },
+    []
+  );
+
+  const bringToFront = useCallback((id: WindowId) => {
+    setZOrder((prev) => bringsWindowToFront(prev, id));
+  }, []);
+
+  const getZIndex = useCallback((id: WindowId) => 20 + zOrder.indexOf(id), [zOrder]);
+
+  // Dragging logic
+  const startDrag = useCallback(
+    (e: MouseEvent<HTMLDivElement>, id: WindowId) => {
+      bringToFront(id);
+      const target = e.target as HTMLElement;
+      const isHandle = Boolean(target.closest('[data-drag-handle]'));
+      const canDragModular = isModularMode && (id === 'visualizer' || id === 'chat' || id === 'tools');
+      if (!isHandle && !canDragModular) return;
+      if (target.closest('button, input, textarea, select, a')) return;
+
+      e.preventDefault();
+      setActiveDragElement(id);
+      dragOffsetRef.current = {
+        x: e.clientX - positions[id].x,
+        y: e.clientY - positions[id].y,
+      };
+    },
+    [bringToFront, isModularMode, positions]
+  );
+
+  useEffect(() => {
+    if (!activeDragElement) return;
+    const onMove = (e: globalThis.MouseEvent) => {
+      setPositions((prev) => ({
+        ...prev,
+        [activeDragElement]: {
+          x: Math.max(40, Math.min(window.innerWidth - 40, e.clientX - dragOffsetRef.current.x)),
+          y: Math.max(70, Math.min(window.innerHeight - 40, e.clientY - dragOffsetRef.current.y)),
+        },
+      }));
+    };
+    const onUp = () => setActiveDragElement(null);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [activeDragElement]);
+
+  // Confirmation helper
+  const askConfirmation = useCallback(
+    (tool: ToolId | string, args: Record<string, unknown>): Promise<boolean> => {
+      if (!requiresConfirmation(tool, settings.tool_permissions)) {
+        return Promise.resolve(true);
+      }
+      return new Promise<boolean>((resolve) => {
+        pendingResolverRef.current = resolve;
+        setConfirmationRequest({
+          id: `req-${Date.now()}`,
+          tool,
+          args,
+        });
+      });
+    },
+    [settings.tool_permissions]
+  );
+
+  const handleConfirmTool = () => {
+    pendingResolverRef.current?.(true);
+    pendingResolverRef.current = null;
+    setConfirmationRequest(null);
+  };
+
+  const handleDenyTool = () => {
+    pendingResolverRef.current?.(false);
+    pendingResolverRef.current = null;
+    setConfirmationRequest(null);
+    appendMessage('SYSTEM', 'Execution denied by user.');
+  };
+
+  // CAD actions
+  const runCadRequest = useCallback(
+    async (mode: 'generate' | 'iterate', promptText: string) => {
+      setShowCadWindow(true);
+      bringToFront('cad');
+      setCadGenerating(true);
+      setCadError(null);
+      setCadRetryInfo({ attempt: 1, maxAttempts: 3, error: null });
+      setCadThoughts([
+        mode === 'generate'
+          ? `Initializing parametric CAD kernel for: "${promptText}"`
+          : `Inspecting existing assembly "${activeProject.cadSpec?.name || 'Model'}"...`,
+        'Requesting geometric primitive graph from Gemini...',
+      ]);
+
+      try {
+        const res = await fetch(mode === 'generate' ? '/api/cad/generate' : '/api/cad/iterate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            mode === 'generate'
+              ? { prompt: promptText }
+              : { prompt: promptText, currentSpec: activeProject.cadSpec || DEFAULT_CAD_SPEC }
+          ),
+        });
+        const data = (await res.json()) as {
+          spec?: unknown;
+          reasoning?: string[];
+          error?: string;
+        };
+        if (!res.ok || data.error) {
+          throw new Error(data.error || `CAD engine returned HTTP ${res.status}`);
+        }
+        const sanitized = sanitizeCadSpec(
+          data.spec,
+          mode === 'iterate' ? (activeProject.cadSpec?.version || 1) + 1 : 1
+        );
+        if (Array.isArray(data.reasoning) && data.reasoning.length > 0) {
+          setCadThoughts((prev) => [...prev, ...data.reasoning!]);
+        }
+        setProjects((prev) => ({
+          ...prev,
+          [currentProject]: {
+            ...(prev[currentProject] ?? makeDefaultProject(currentProject)),
+            cadSpec: sanitized,
+          },
+        }));
+        appendMessage(
+          'ADA',
+          `CAD assembly "${sanitized.name}" ready (${sanitized.parts.length} parts), Sir.`,
+          { toolCall: mode === 'generate' ? 'generate_cad' : 'iterate_cad' }
+        );
+      } catch (err) {
+        const msg = (err as Error)?.message || 'Failed to generate CAD model.';
+        setCadError(msg);
+        setCadThoughts((prev) => [...prev, `ERROR: ${msg}`]);
+        appendMessage('SYSTEM', msg, { error: true });
+      } finally {
+        setCadGenerating(false);
+      }
+    },
+    [activeProject.cadSpec, appendMessage, bringToFront, currentProject]
+  );
+
+  // Web Agent action
+  const runWebAgent = useCallback(
+    async (promptText: string) => {
+      setShowBrowserWindow(true);
+      bringToFront('browser');
+      const stamp = new Date().toLocaleTimeString([], { hour12: false });
+      setBrowserState({
+        query: promptText,
+        summary: '',
+        sources: [],
+        logs: [`[${stamp}] Launching grounded web search: "${promptText}"`],
+        loading: true,
+        error: null,
+      });
+
+      try {
+        const res = await fetch('/api/web-agent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: promptText }),
+        });
+        const data = (await res.json()) as {
+          summary?: string;
+          sources?: Array<{ url: string; title?: string }>;
+          logs?: string[];
+          error?: string;
+        };
+        if (!res.ok || data.error) {
+          throw new Error(data.error || `Web Agent HTTP ${res.status}`);
+        }
+        setBrowserState({
+          query: promptText,
+          summary: data.summary || '',
+          sources: Array.isArray(data.sources) ? data.sources : [],
+          logs: (data.logs || ['Task complete.']).map((l) => `[${stamp}] ${l}`),
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        const msg = (err as Error)?.message || 'Web Agent request failed.';
+        setBrowserState({
+          query: promptText,
+          summary: '',
+          sources: [],
+          logs: [`[${stamp}] ERROR: ${msg}`],
+          loading: false,
+          error: msg,
+        });
+      }
+    },
+    [bringToFront]
+  );
+
+  // Printer slicing -> upload -> print pipeline
+  const startPrintPipeline = useCallback(
+    (printerName: string, specToPrint?: CadSpec) => {
+      const targetSpec = specToPrint || activeProject.cadSpec || DEFAULT_CAD_SPEC;
+      const safeFile = `${sanitizeProjectName(targetSpec.name)}.gcode`;
+      setShowPrinterWindow(true);
+      bringToFront('printer');
+
+      if (slicerTimerRef.current) window.clearInterval(slicerTimerRef.current);
+
+      let pct = 5;
+      setSlicingProgress({
+        percent: pct,
+        message: `Slicing ${targetSpec.name} for ${printerName}...`,
+        active: true,
+        stage: 'slicing',
+        printerName,
+        filename: safeFile,
+      });
+
+      slicerTimerRef.current = window.setInterval(() => {
+        pct += 12;
+        if (pct < 48) {
+          setSlicingProgress({
+            percent: pct,
+            message: `Generating toolpaths (${pct}%)...`,
+            active: true,
+            stage: 'slicing',
+            printerName,
+            filename: safeFile,
+          });
+        } else if (pct < 82) {
+          setSlicingProgress({
+            percent: pct,
+            message: `Uploading ${safeFile} to ${printerName}...`,
+            active: true,
+            stage: 'uploading',
+            printerName,
+            filename: safeFile,
+          });
+        } else {
+          if (slicerTimerRef.current) {
+            window.clearInterval(slicerTimerRef.current);
+            slicerTimerRef.current = null;
+          }
+          setSlicingProgress({
+            percent: 100,
+            message: `Dispatched ${safeFile} to ${printerName}`,
+            active: false,
+            stage: 'printing',
+            printerName,
+            filename: safeFile,
+          });
+          setPrinters((prev) =>
+            prev.map((p) =>
+              p.name.toLowerCase() === printerName.toLowerCase() || p.host === printerName
+                ? {
+                    ...p,
+                    status: {
+                      state: 'printing',
+                      progress_percent: 4,
+                      filename: safeFile,
+                      time_remaining: '42m',
+                      temperatures: {
+                        hotend: { current: 210, target: 220 },
+                        bed: { current: 58, target: 60 },
+                      },
+                    },
+                  }
+                : p
+            )
+          );
+          appendMessage(
+            'ADA',
+            `Slicing complete. Dispatched "${safeFile}" to ${printerName}, Sir.`,
+            { toolCall: 'print_stl' }
+          );
+        }
+      }, 280);
+    },
+    [activeProject.cadSpec, appendMessage, bringToFront]
+  );
+
+  const executiveReport = useMemo(
+    () =>
+      generateExecutiveReport({
+        sources: brainSources,
+        tasks: businessTasks,
+        appointments,
+        calls: callLogs,
+        printersTotal: printers.length,
+        printersPrinting: printers.filter((p) => p.status.state === 'printing').length,
+        lightsOn: kasaDevices.filter((d) => d.is_on).length,
+        lightsTotal: kasaDevices.length,
+      }),
+    [appointments, brainSources, businessTasks, callLogs, kasaDevices, printers]
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/phone/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { configured?: boolean; fromNumberMasked?: string | null } | null) => {
+        if (!active) return;
+        setPhoneBridgeStatus({
+          checking: false,
+          configured: Boolean(data?.configured),
+          fromNumberMasked: typeof data?.fromNumberMasked === 'string' ? data.fromNumberMasked : null,
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setPhoneBridgeStatus({ checking: false, configured: false, fromNumberMasked: null });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const launchPhoneCall = useCallback(
+    async (reason: string, urgency: 'normal' | 'urgent' = 'urgent'): Promise<PhoneCallEvent> => {
+      const cleanReason = reason.trim() || 'J.A.R.V.I.S richiede la tua attenzione.';
+      const normalized = normalizePhoneNumber(userPhoneNumber);
+      const displayNumber = normalized || 'Numero non configurato';
+      const callId = `call-${Date.now()}`;
+
+      const baseEvent: PhoneCallEvent = {
+        id: callId,
+        reason: cleanReason,
+        urgency,
+        phoneNumber: displayNumber,
+        status: 'ringing',
+        timestamp: new Date().toISOString(),
+        mode: 'in_app_fallback',
+      };
+
+      if (!normalized || !isValidE164(normalized)) {
+        setPhoneCallFeedback({
+          tone: 'error',
+          message: 'Inserisci un numero internazionale valido (es. +393292450020).',
+        });
+        setCallLogs((prev) => [baseEvent, ...prev]);
+        setActiveCall(baseEvent);
+        appendMessage('SYSTEM', `Alert in-app avviato (numero non valido): ${cleanReason}`, {
+          toolCall: 'trigger_phone_call',
+        });
+        return baseEvent;
+      }
+
+      setIsCallingPhone(true);
+      setPhoneCallFeedback({ tone: 'info', message: `Invio richiesta di chiamata verso ${normalized}...` });
+
+      try {
+        const res = await fetch('/api/phone/call', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ to: normalized, reason: cleanReason, urgency }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          configured?: boolean;
+          mode?: 'twilio' | 'in_app_fallback';
+          sid?: string | null;
+          error?: string;
+        };
+
+        if (res.ok && data.ok && data.mode === 'twilio') {
+          const queuedEvent: PhoneCallEvent = {
+            ...baseEvent,
+            status: 'queued',
+            mode: 'twilio',
+            providerSid: data.sid ?? null,
+          };
+          setPhoneBridgeStatus((prev) => ({ ...prev, checking: false, configured: true }));
+          setCallLogs((prev) => [queuedEvent, ...prev]);
+          setPhoneCallFeedback({
+            tone: 'ok',
+            message: `Chiamata reale avviata via Twilio verso ${normalized}.`,
+          });
+          appendMessage('SYSTEM', `Chiamata Twilio avviata verso ${normalized}: ${cleanReason}`, {
+            toolCall: 'trigger_phone_call',
+          });
+          return queuedEvent;
+        }
+
+        const isUnconfigured = data.configured === false || res.status === 503;
+        const fallbackEvent: PhoneCallEvent = {
+          ...baseEvent,
+          status: isUnconfigured ? 'ringing' : 'failed',
+          mode: 'in_app_fallback',
+        };
+        setCallLogs((prev) => [fallbackEvent, ...prev]);
+        setActiveCall(fallbackEvent);
+        setPhoneCallFeedback({
+          tone: isUnconfigured ? 'info' : 'error',
+          message:
+            data.error ||
+            'Bridge telefonico non disponibile: attivato alert vocale in-app.',
+        });
+        if (isUnconfigured) {
+          setPhoneBridgeStatus({ checking: false, configured: false, fromNumberMasked: null });
+        }
+        appendMessage(
+          'SYSTEM',
+          `${isUnconfigured ? 'Alert in-app avviato (Twilio non configurato)' : 'Errore bridge telefonico, attivato alert in-app'}: ${cleanReason}`,
+          { toolCall: 'trigger_phone_call', error: !isUnconfigured }
+        );
+        return fallbackEvent;
+      } catch {
+        setCallLogs((prev) => [baseEvent, ...prev]);
+        setActiveCall(baseEvent);
+        setPhoneCallFeedback({
+          tone: 'error',
+          message: 'Server non raggiungibile: attivato alert vocale in-app.',
+        });
+        appendMessage('SYSTEM', `Alert in-app avviato (errore di rete): ${cleanReason}`, {
+          toolCall: 'trigger_phone_call',
+          error: true,
+        });
+        return baseEvent;
+      } finally {
+        setIsCallingPhone(false);
+      }
+    },
+    [appendMessage, userPhoneNumber]
+  );
+
+  // Unified tool executor (used by both /api/chat and /live WebSocket)
+  const executeToolCall = useCallback(
+    async (call: PendingToolExecution): Promise<unknown> => {
+      const guardDecision = loopGuardRef.current.check(call.name, call.args);
+      if (!guardDecision.allowed) {
+        appendMessage('SYSTEM', guardDecision.reason || 'Azione bloccata da LoopGuard.', { error: true });
+        return { status: 'blocked_loopguard', reason: guardDecision.reason };
+      }
+
+      const targetPath = typeof call.args.path === 'string' ? call.args.path : '';
+      const safetyCheck = classifyAction({
+        name: call.name,
+        target: targetPath || String(call.args.target || ''),
+        isWrite: call.name === 'write_file',
+        readOnlyRoots: brainSources.filter((s) => s.readOnly).map((s) => s.pathOrRef),
+      });
+      if (safetyCheck.verdict === 'BLOCK') {
+        appendMessage('SYSTEM', safetyCheck.reason, { error: true });
+        return { status: 'blocked_by_guardrail', reason: safetyCheck.reason };
+      }
+
+      const approved = await askConfirmation(call.name, call.args);
+      if (!approved) return { status: 'denied_by_user' };
+
+      switch (call.name) {
+        case 'generate_cad': {
+          const p = String(call.args.prompt || '');
+          const cadNode = brainSources.find((s) => s.category === 'app' && /cad/i.test(s.name));
+          if (cadNode) pulseNodes([cadNode.id]);
+          void runCadRequest('generate', p);
+          return { status: 'started', prompt: p };
+        }
+        case 'iterate_cad': {
+          const p = String(call.args.prompt || '');
+          void runCadRequest('iterate', p);
+          return { status: 'started', prompt: p };
+        }
+        case 'run_web_agent': {
+          const p = String(call.args.prompt || '');
+          void runWebAgent(p);
+          return { status: 'started', prompt: p };
+        }
+        case 'create_project': {
+          const name = sanitizeProjectName(String(call.args.name || 'new_project'));
+          setProjects((prev) => ({ ...prev, [name]: prev[name] ?? makeDefaultProject(name) }));
+          setCurrentProject(name);
+          setBrainSources((prev) => {
+            if (prev.length >= MAX_BRAIN_NODES || prev.some((s) => s.category === 'project' && s.name.toLowerCase() === name.toLowerCase())) {
+              return prev;
+            }
+            const nextNode: BrainSourceNode = {
+              id: `src-proj-${name}-${Date.now()}`,
+              name,
+              category: 'project',
+              pathOrRef: `Projects/${name}`,
+              summary: 'Progetto collegato automaticamente alla rete neurale.',
+              enabled: true,
+              readOnly: false,
+              addedAt: new Date().toISOString(),
+            };
+            pulseNodes([nextNode.id]);
+            return [...prev, nextNode];
+          });
+          appendMessage('SYSTEM', `Created & linked project "${name}" into neural network.`, { toolCall: 'create_project' });
+          return { status: 'ok', project: name };
+        }
+        case 'switch_project': {
+          const name = sanitizeProjectName(String(call.args.name || 'default'));
+          setProjects((prev) => ({ ...prev, [name]: prev[name] ?? makeDefaultProject(name) }));
+          setCurrentProject(name);
+          appendMessage('SYSTEM', `Switched to project "${name}".`, { toolCall: 'switch_project' });
+          return { status: 'ok', project: name };
+        }
+        case 'list_projects': {
+          const list = Object.keys(projects);
+          appendMessage('SYSTEM', `Projects: ${list.join(', ')}`, { toolCall: 'list_projects' });
+          return { projects: list };
+        }
+        case 'create_directory':
+          appendMessage('SYSTEM', `Folder created: ${String(call.args.path || '')}`, { toolCall: 'create_directory' });
+          return { status: 'ok' };
+        case 'write_file': {
+          const filePath = String(call.args.path || 'note.txt');
+          const content = String(call.args.content || '');
+          setProjects((prev) => {
+            const proj = prev[currentProject] ?? makeDefaultProject(currentProject);
+            const nextFiles = [
+              ...proj.files.filter((f) => f.path !== filePath),
+              { path: filePath, content, updatedAt: new Date().toISOString() },
+            ];
+            return { ...prev, [currentProject]: { ...proj, files: nextFiles } };
+          });
+          appendMessage('SYSTEM', `Saved file "${filePath}" in ${currentProject}.`, { toolCall: 'write_file' });
+          return { status: 'ok', path: filePath };
+        }
+        case 'read_directory': {
+          const files = (projects[currentProject]?.files || []).map((f) => f.path);
+          return { files };
+        }
+        case 'read_file': {
+          const filePath = String(call.args.path || '');
+          const found = (projects[currentProject]?.files || []).find((f) => f.path === filePath);
+          return found ? { content: found.content } : { error: 'File not found' };
+        }
+        case 'list_smart_devices':
+          setShowKasaWindow(true);
+          bringToFront('kasa');
+          return { devices: kasaDevices };
+        case 'control_light': {
+          const target = String(call.args.target || '').toLowerCase();
+          const action = String(call.args.action || 'set').toLowerCase();
+          const bri = typeof call.args.brightness === 'number' ? clampBrightness(call.args.brightness) : undefined;
+          const colorName = typeof call.args.color === 'string' ? colorNameToHsv(call.args.color) : null;
+          setShowKasaWindow(true);
+          bringToFront('kasa');
+          setKasaDevices((prev) =>
+            prev.map((d) => {
+              const matches =
+                d.ip.toLowerCase() === target ||
+                d.alias.toLowerCase().includes(target) ||
+                target === 'all';
+              if (!matches) return d;
+              return {
+                ...d,
+                is_on: action === 'turn_off' ? false : true,
+                brightness: bri ?? d.brightness,
+                hsv: colorName ? { ...d.hsv, ...colorName } : d.hsv,
+              };
+            })
+          );
+          appendMessage('SYSTEM', `Updated smart light "${String(call.args.target)}".`, { toolCall: 'control_light' });
+          return { status: 'ok' };
+        }
+        case 'discover_printers':
+          setShowPrinterWindow(true);
+          bringToFront('printer');
+          return { printers };
+        case 'print_stl': {
+          const targetPrinter = String(call.args.printer || printers[0]?.name || 'Creality K1');
+          startPrintPipeline(targetPrinter);
+          return { status: 'slicing_started', printer: targetPrinter };
+        }
+        case 'book_appointment': {
+          const title = String(call.args.title || 'Nuovo appuntamento').trim();
+          const date = String(call.args.date || new Date().toISOString().slice(0, 10));
+          const time = String(call.args.time || '10:00');
+          const durationMin = Math.max(5, Number(call.args.durationMin) || 30);
+          const notes = typeof call.args.notes === 'string' ? call.args.notes : undefined;
+          const conflict = hasAppointmentConflict({ date, time, durationMin }, appointments);
+          const nextApt: Appointment = {
+            id: `apt-${Date.now()}`,
+            title,
+            date,
+            time,
+            durationMin,
+            notes,
+            status: 'scheduled',
+            createdAt: new Date().toISOString(),
+          };
+          setAppointments((prev) => [...prev, nextApt]);
+          setShowAgendaWindow(true);
+          bringToFront('agenda');
+          appendMessage(
+            'SYSTEM',
+            conflict
+              ? `Appuntamento "${title}" salvato con conflitto su "${conflict.title}".`
+              : `Appuntamento "${title}" prenotato per il ${date} alle ${time}.`,
+            { toolCall: 'book_appointment' }
+          );
+          return { status: 'booked', appointment: nextApt, conflictWith: conflict?.title ?? null };
+        }
+        case 'list_appointments': {
+          setShowAgendaWindow(true);
+          bringToFront('agenda');
+          const briefing = formatAppointmentBriefing(getNextAppointment(appointments));
+          return { briefing, appointments };
+        }
+        case 'generate_business_report': {
+          setShowReportsWindow(true);
+          bringToFront('reports');
+          pulseNodes(brainSources.filter((s) => s.enabled).map((s) => s.id));
+          return { report: executiveReport };
+        }
+        case 'add_business_task': {
+          const title = String(call.args.title || '').trim();
+          if (!title) return { error: 'Titolo attività mancante' };
+          const rawPrio = String(call.args.priority || 'medium').toLowerCase();
+          const priority: TaskPriority =
+            rawPrio === 'high' || rawPrio === 'low' ? rawPrio : 'medium';
+          const task: BusinessTask = {
+            id: `tsk-${Date.now()}`,
+            title,
+            priority,
+            done: false,
+            createdAt: new Date().toISOString(),
+          };
+          setBusinessTasks((prev) => [task, ...prev]);
+          setShowReportsWindow(true);
+          bringToFront('reports');
+          appendMessage('SYSTEM', `Attività aggiunta: "${title}" (${priority}).`, {
+            toolCall: 'add_business_task',
+          });
+          return { status: 'ok', task };
+        }
+        case 'trigger_phone_call': {
+          const reason = String(call.args.reason || 'Escalation richiesta da J.A.R.V.I.S.');
+          const urgency = call.args.urgency === 'normal' ? 'normal' : 'urgent';
+          const event = await launchPhoneCall(reason, urgency);
+          return {
+            status: event.mode === 'twilio' ? 'twilio_call_queued' : 'in_app_alert_triggered',
+            mode: event.mode ?? 'in_app_fallback',
+            call: event,
+          };
+        }
+        case 'read_authorized_source': {
+          const query = String(call.args.query || '');
+          const matches = searchAuthorizedSources(brainSources, query);
+          pulseNodes(matches.map((m) => m.id));
+          setShowSourcesWindow(true);
+          bringToFront('sources');
+          if (matches[0]) setSelectedSourceId(matches[0].id);
+          return {
+            matches: matches.map((m) => ({
+              name: m.name,
+              category: m.category,
+              pathOrRef: m.pathOrRef,
+              readOnly: m.readOnly,
+              content: (m.content || m.summary || '').slice(0, 1200),
+            })),
+          };
+        }
+        default:
+          return { error: `Unknown tool: ${call.name}` };
+      }
+    },
+    [
+      appendMessage,
+      appointments,
+      askConfirmation,
+      brainSources,
+      bringToFront,
+      currentProject,
+      executiveReport,
+      kasaDevices,
+      launchPhoneCall,
+      printers,
+      projects,
+      pulseNodes,
+      runCadRequest,
+      runWebAgent,
+      startPrintPipeline,
+    ]
+  );
+
+  // Live voice hook
+  const liveVoice = useLiveVoice({
+    enabled: isConnected && !isMuted,
+    micDeviceId: selectedMicId,
+    voiceName: selectedLiveVoice,
+    onUserTranscript: (text) => appendMessage('USER', text),
+    onAdaTranscript: (text) => appendMessage('ADA', text),
+    onToolCall: (call) => executeToolCall(call),
+    onError: (msg) => {
+      appendMessage('SYSTEM', msg, { error: true });
+      setIsMuted(true);
+    },
+  });
+
+  // Hand Gesture Tracking with MediaPipe HandLandmarker (uses /hand_landmarker.task)
+  useEffect(() => {
+    if (!isVideoOn) {
+      setFps(0);
+      return;
+    }
+
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+    let rafId = 0;
+    let frameCounter = 0;
+    let lastFpsStamp = performance.now();
+
+    const startCamera = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: selectedWebcamId ? { deviceId: { exact: selectedWebcamId } } : { width: 320, height: 180 },
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+
+        if (isHandTrackingEnabled && !handLandmarkerRef.current) {
+          const vision = await FilesetResolver.forVisionTasks(
+            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm'
+          );
+          handLandmarkerRef.current = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: '/hand_landmarker.task' },
+            runningMode: 'VIDEO',
+            numHands: 1,
+          });
+        }
+
+        const loop = (now: number) => {
+          if (cancelled) return;
+          frameCounter += 1;
+          if (now - lastFpsStamp >= 1000) {
+            setFps(frameCounter);
+            frameCounter = 0;
+            lastFpsStamp = now;
+          }
+
+          const video = videoRef.current;
+          const canvas = handCanvasRef.current;
+          if (video && canvas && video.readyState >= 2) {
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.save();
+              ctx.clearRect(0, 0, canvas.width, canvas.height);
+              if (settings.camera_flipped) {
+                ctx.translate(canvas.width, 0);
+                ctx.scale(-1, 1);
+              }
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              ctx.restore();
+
+              if (isHandTrackingEnabled && handLandmarkerRef.current) {
+                const res = handLandmarkerRef.current.detectForVideo(video, now);
+                const hand = res.landmarks?.[0];
+                if (hand && hand[8] && hand[4]) {
+                  const idx = hand[8];
+                  const thumb = hand[4];
+                  const nx = settings.camera_flipped ? 1 - idx.x : idx.x;
+                  const sens = settings.cursor_sensitivity;
+                  const cx = Math.max(0, Math.min(window.innerWidth, (nx - 0.5) * sens * window.innerWidth + window.innerWidth / 2));
+                  const cy = Math.max(0, Math.min(window.innerHeight, (idx.y - 0.5) * sens * window.innerHeight + window.innerHeight / 2));
+                  setCursorPos({ x: cx, y: cy });
+                  const pinchDist = Math.hypot(idx.x - thumb.x, idx.y - thumb.y);
+                  setIsPinching(pinchDist < 0.055);
+
+                  ctx.fillStyle = '#22d3ee';
+                  for (const pt of hand) {
+                    const px = (settings.camera_flipped ? 1 - pt.x : pt.x) * canvas.width;
+                    const py = pt.y * canvas.height;
+                    ctx.beginPath();
+                    ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+                    ctx.fill();
+                  }
+                }
+              }
+            }
+          }
+          rafId = requestAnimationFrame(loop);
+        };
+        rafId = requestAnimationFrame(loop);
+      } catch (err) {
+        appendMessage('SYSTEM', `Camera error: ${(err as Error)?.message || 'Unavailable'}`, { error: true });
+        setIsVideoOn(false);
+      }
+    };
+
+    void startCamera();
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      stream?.getTracks().forEach((t) => t.stop());
+    };
+  }, [isVideoOn, isHandTrackingEnabled, selectedWebcamId, settings.camera_flipped, settings.cursor_sensitivity, appendMessage]);
+
+  // Send text command
+  const handleSendCommand = async () => {
+    const clean = inputValue.trim();
+    if (!clean || isChatBusy || !isConnected) return;
+    setInputValue('');
+    appendMessage('USER', clean);
+    setIsChatBusy(true);
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: clean,
+          history: messages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
+          context: {
+            project: currentProject,
+            lights: kasaDevices.map((d) => ({ alias: d.alias, ip: d.ip, is_on: d.is_on, brightness: d.brightness })),
+            printers: printers.map((p) => ({ name: p.name, host: p.host, state: p.status.state })),
+            cadName: activeProject.cadSpec?.name || null,
+            authorizedSources: buildBrainContextSummary(brainSources),
+            appointments: appointments.slice(0, 12),
+            businessTasks: businessTasks.slice(0, 15),
+            userPhoneConfigured: Boolean(userPhoneNumber.trim()),
+          },
+        }),
+      });
+      const data = (await res.json()) as {
+        text?: string;
+        toolCalls?: PendingToolExecution[];
+        error?: string;
+      };
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `Server error (${res.status})`);
+      }
+
+      if (data.text) {
+        appendMessage('ADA', data.text);
+        speakText(data.text);
+      }
+      if (Array.isArray(data.toolCalls)) {
+        for (const tc of data.toolCalls) {
+          await executeToolCall(tc);
+        }
+      }
+    } catch (err) {
+      appendMessage('SYSTEM', (err as Error)?.message || 'Unable to reach J.A.R.V.I.S backend.', { error: true });
+    } finally {
+      setIsChatBusy(false);
+    }
+  };
+
+  // Memory save & download
+  const handleSaveMemory = (filename: string) => {
+    const content = formatMemoryTranscript(messages, currentProject);
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${filename.replace(/\.txt$/i, '')}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setShowMemoryPrompt(false);
+    appendMessage('SYSTEM', `Memory "${filename}.txt" downloaded and archived.`);
+  };
+
+  const handleResetSession = () => {
+    setMessages([
+      {
+        id: `reset-${Date.now()}`,
+        sender: 'ADA',
+        text: 'Session memory cleared, Sir. Standing by.',
+        time: formatClockTime(),
+      },
+    ]);
+    setShowMemoryPrompt(false);
+  };
+
+  const updateSettings = (patch: Partial<AdaSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.face_auth_enabled === true) {
+      setIsLocked(true);
+    }
+  };
+
+  const togglePermission = (toolId: ToolId) => {
+    setSettings((prev) => ({
+      ...prev,
+      tool_permissions: {
+        ...prev.tool_permissions,
+        [toolId]: !prev.tool_permissions[toolId],
+      },
+    }));
+  };
+
+  const chatWidth = Math.min(640, Math.max(308, viewport.w - 24));
+  const chatHeight = 126;
+  const lastUserMessage = [...messages].reverse().find((m) => m.sender === 'USER')?.text || '';
+  const lastAdaMessage = [...messages].reverse().find((m) => m.sender === 'ADA')?.text || '';
+  const subtitleBottomPx = isMinimizedHud ? 78 : Math.max(216, Math.round(viewport.h - (positions.chat.y - chatHeight / 2) + 8));
+
+  return (
+    <div className="h-screen w-screen bg-white text-slate-900 font-mono overflow-hidden flex flex-col relative selection:bg-sky-100 selection:text-slate-900">
+      {isLocked && <AuthLock onUnlocked={() => setIsLocked(false)} />}
+
+      {/* Hand Gesture Cursor */}
+      {isVideoOn && isHandTrackingEnabled && (
+        <div
+          className={`fixed w-6 h-6 border-2 rounded-full pointer-events-none z-[140] transition-transform duration-75 ${
+            isPinching ? 'bg-sky-500 border-sky-600 scale-75' : 'border-sky-600'
+          }`}
+          style={{ left: cursorPos.x, top: cursorPos.y, transform: 'translate(-50%, -50%)' }}
+        >
+          <div className="absolute top-1/2 left-1/2 w-1 h-1 bg-slate-900 rounded-full -translate-x-1/2 -translate-y-1/2" />
+        </div>
+      )}
+
+      {/* Top Header Bar (pure white, no backdrop-blur over WebGL) */}
+      <header className="z-50 flex items-center justify-between px-3 py-2 border-b border-slate-200 bg-white select-none shrink-0 gap-2">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <h1 className="text-base sm:text-xl font-bold tracking-[0.16em] sm:tracking-[0.2em] text-slate-900 shrink-0">
+            J.A.R.V.I.S
+          </h1>
+          <span className="text-[10px] text-slate-500 border border-slate-200 bg-slate-50 px-1.5 py-0.5 rounded shrink-0">
+            V2.0.0
+          </span>
+          {isVideoOn && (
+            <span className="text-[10px] text-emerald-700 border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0">
+              FPS: {fps}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowSourcesWindow((v) => !v);
+              bringToFront('sources');
+            }}
+            className="hidden sm:flex items-center gap-1 text-[10px] text-teal-700 border border-teal-200 bg-teal-50 hover:bg-teal-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
+          >
+            <Network size={10} />
+            <span>{brainSources.filter((s) => s.enabled).length} Fonti</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowAgendaWindow((v) => !v);
+              bringToFront('agenda');
+            }}
+            className="hidden md:flex items-center gap-1 text-[10px] text-emerald-700 border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
+          >
+            <Calendar size={10} />
+            <span>{appointments.filter((a) => a.status === 'scheduled').length} Ag.</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowPrinterWindow((v) => !v);
+              bringToFront('printer');
+            }}
+            className="hidden lg:flex items-center gap-1 text-[10px] text-sky-700 border border-sky-200 bg-sky-50 hover:bg-sky-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
+          >
+            <Printer size={10} />
+            <span>{printers.length} Printers</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowKasaWindow((v) => !v);
+              bringToFront('kasa');
+            }}
+            className="hidden lg:flex items-center gap-1 text-[10px] text-amber-700 border border-amber-200 bg-amber-50 hover:bg-amber-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
+          >
+            <Lightbulb size={10} />
+            <span>{kasaDevices.filter((d) => d.is_on).length} Active</span>
+          </button>
+        </div>
+
+        {/* Center Mic Audio Waveform */}
+        <div className="hidden sm:flex flex-1 justify-center mx-2 overflow-hidden">
+          <TopAudioBar audioData={liveVoice.micBars} />
+        </div>
+
+        {/* Right Clock + Window Controls */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-1 text-[11px] text-slate-600 px-1.5">
+            <Clock size={12} className="text-slate-400" />
+            <span>{currentTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsMinimizedHud((v) => !v)}
+            aria-label={isMinimizedHud ? 'Restore HUD windows' : 'Minimize HUD windows'}
+            title="Minimize/Restore Panels"
+            className="p-1 hover:bg-slate-100 rounded text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+          >
+            <Minus size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setPositions(computeInitialPositions(window.innerWidth, window.innerHeight))}
+            aria-label="Reset window layout"
+            title="Reset Layout"
+            className="p-1 hover:bg-slate-100 rounded text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+          >
+            <RotateCcw size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowMemoryPrompt(true)}
+            aria-label="Save memory or exit session"
+            title="Save Memory & Exit"
+            className="p-1 hover:bg-red-50 rounded text-red-600 transition-colors cursor-pointer"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Pure White Workspace with ENORMOUS Full-Bleed 3D Brain */}
+      <main className="flex-1 relative z-10 overflow-hidden bg-white">
+        {/* Floating Project Pill */}
+        <button
+          type="button"
+          onClick={() => setShowSettings(true)}
+          className="hidden sm:block fixed top-[60px] left-1/2 -translate-x-1/2 text-slate-800 text-[10px] font-mono tracking-[0.2em] z-[45] bg-white/95 hover:bg-sky-50 px-3.5 py-1 rounded-full border border-slate-200 shadow-xs transition-colors cursor-pointer font-bold"
+        >
+          PROJECT: {currentProject.toUpperCase()}
+        </button>
+
+        {/* Full-Viewport Enormous Anatomical 3D Brain Core */}
+        <div
+          id="visualizer"
+          className="absolute inset-0 z-0 bg-white overflow-hidden pointer-events-auto"
+        >
+          <NeuralBrain3D
+            sources={brainSources}
+            activeNodeIds={activeNodeIds}
+            audioData={liveVoice.isSpeaking ? liveVoice.aiBars : liveVoice.micBars}
+            isListening={isConnected && !isMuted}
+            isSpeaking={liveVoice.isSpeaking}
+            isThinking={isChatBusy}
+            intensity={liveVoice.intensity}
+            onSelectNode={(node) => {
+              setSelectedSourceId(node.id);
+              pulseNodes([node.id]);
+              setShowSourcesWindow(true);
+              bringToFront('sources');
+            }}
+            onOpenSources={() => {
+              setShowSourcesWindow(true);
+              bringToFront('sources');
+            }}
+          />
+        </div>
+
+        {/* Live Subtitles Strip (compact, sitting just above ChatModule) */}
+        {!isMinimizedHud && (
+          <SubtitleBar
+            visible={subtitlesEnabled}
+            userText={lastUserMessage}
+            adaText={lastAdaMessage}
+            isListening={isConnected && !isMuted}
+            isSpeaking={liveVoice.isSpeaking}
+            isThinking={isChatBusy}
+            ttsEnabled={ttsEnabled}
+            onToggleTts={() => setTtsEnabled((v) => !v)}
+            onClose={() => setSubtitlesEnabled(false)}
+            bottomPx={subtitleBottomPx}
+          />
+        )}
+
+        {/* Camera Feed PiP */}
+        {isVideoOn && (
+          <div className="fixed bottom-20 right-4 z-40 border border-slate-300 rounded-xl overflow-hidden shadow-lg w-56 sm:w-72 aspect-video bg-white">
+            <video ref={videoRef} autoPlay muted playsInline className="hidden" />
+            <div className="absolute top-1.5 left-1.5 text-[10px] text-slate-900 bg-white/90 px-2 py-0.5 rounded border border-slate-200 z-10 font-bold tracking-wider">
+              CAM_01 {isHandTrackingEnabled ? '• HAND' : ''}
+            </div>
+            <canvas ref={handCanvasRef} width={320} height={180} className="w-full h-full object-cover" />
+          </div>
+        )}
+
+        {/* Chat Module */}
+        {!isMinimizedHud && (
+          <ChatModule
+            messages={messages}
+            inputValue={inputValue}
+            setInputValue={setInputValue}
+            onSend={handleSendCommand}
+            isBusy={isChatBusy}
+            isModularMode={isModularMode}
+            activeDragElement={activeDragElement}
+            position={positions.chat}
+            width={chatWidth}
+            height={chatHeight}
+            onMouseDown={(e) => startDrag(e, 'chat')}
+            zIndex={getZIndex('chat')}
+          />
+        )}
+
+        {/* Draggable Modular Windows */}
+        {!isMinimizedHud && showCadWindow && (
+          <CadWindow
+            spec={activeProject.cadSpec || DEFAULT_CAD_SPEC}
+            isGenerating={cadGenerating}
+            thoughts={cadThoughts}
+            error={cadError}
+            retryInfo={cadRetryInfo}
+            position={positions.cad}
+            width={Math.min(460, viewport.w - 24)}
+            height={Math.min(420, viewport.h - 140)}
+            zIndex={getZIndex('cad')}
+            onMouseDown={(e) => startDrag(e, 'cad')}
+            onClose={() => setShowCadWindow(false)}
+            onGenerate={(p) => void runCadRequest('generate', p)}
+            onIterate={(p) => void runCadRequest('iterate', p)}
+            onSendToPrinter={(spec) => startPrintPipeline(printers[0]?.name || 'Creality K1', spec)}
+          />
+        )}
+
+        {!isMinimizedHud && showBrowserWindow && (
+          <BrowserWindow
+            state={browserState}
+            position={positions.browser}
+            width={Math.min(500, viewport.w - 24)}
+            height={Math.min(410, viewport.h - 140)}
+            zIndex={getZIndex('browser')}
+            onMouseDown={(e) => startDrag(e, 'browser')}
+            onClose={() => setShowBrowserWindow(false)}
+            onSubmitPrompt={(p) => void runWebAgent(p)}
+          />
+        )}
+
+        {!isMinimizedHud && showKasaWindow && (
+          <KasaWindow
+            devices={kasaDevices}
+            position={positions.kasa}
+            zIndex={getZIndex('kasa')}
+            isDragging={activeDragElement === 'kasa'}
+            onMouseDown={(e) => startDrag(e, 'kasa')}
+            onClose={() => setShowKasaWindow(false)}
+            onToggleDevice={(ip) =>
+              setKasaDevices((prev) => prev.map((d) => (d.ip === ip ? { ...d, is_on: !d.is_on } : d)))
+            }
+            onChangeBrightness={(ip, val) =>
+              setKasaDevices((prev) =>
+                prev.map((d) => (d.ip === ip ? { ...d, brightness: clampBrightness(val) } : d))
+              )
+            }
+            onChangeColor={(ip, hue) =>
+              setKasaDevices((prev) =>
+                prev.map((d) => (d.ip === ip ? { ...d, hsv: { ...d.hsv, h: clampHue(hue) } } : d))
+              )
+            }
+            onRediscover={() => appendMessage('SYSTEM', `Smart Home bridge synced: ${kasaDevices.length} devices.`)}
+          />
+        )}
+
+        {!isMinimizedHud && showPrinterWindow && (
+          <PrinterWindow
+            printers={printers}
+            slicingProgress={slicingProgress}
+            activeCadName={(activeProject.cadSpec || DEFAULT_CAD_SPEC).name}
+            position={positions.printer}
+            zIndex={getZIndex('printer')}
+            onMouseDown={(e) => startDrag(e, 'printer')}
+            onClose={() => setShowPrinterWindow(false)}
+            onAddPrinter={(name, host) => {
+              setPrinters((prev) => [
+                ...prev,
+                {
+                  name,
+                  host,
+                  port: 7125,
+                  printer_type: 'moonraker',
+                  camera_url: null,
+                  status: {
+                    state: 'idle',
+                    progress_percent: 0,
+                    temperatures: {
+                      hotend: { current: 24, target: 0 },
+                      bed: { current: 22, target: 0 },
+                    },
+                  },
+                },
+              ]);
+              appendMessage('SYSTEM', `Added 3D printer "${name}" (${host}).`);
+            }}
+            onDiscover={() => appendMessage('SYSTEM', `Discovered ${printers.length} configured 3D printers.`)}
+            onStartPrint={(printerName) => startPrintPipeline(printerName)}
+          />
+        )}
+
+        {!isMinimizedHud && showSourcesWindow && (
+          <BrainSourcesWindow
+            sources={brainSources}
+            selectedSourceId={selectedSourceId}
+            position={positions.sources}
+            width={Math.min(390, viewport.w - 20)}
+            height={Math.min(470, viewport.h - 140)}
+            zIndex={getZIndex('sources')}
+            onMouseDown={(e) => startDrag(e, 'sources')}
+            onClose={() => setShowSourcesWindow(false)}
+            onAddSource={(node) => {
+              setBrainSources((prev) => [node, ...prev]);
+              setSelectedSourceId(node.id);
+              appendMessage('SYSTEM', `Fonte autorizzata aggiunta: "${node.name}" (${node.category}).`);
+            }}
+            onToggleSource={(id) =>
+              setBrainSources((prev) => prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)))
+            }
+            onToggleReadOnly={(id) =>
+              setBrainSources((prev) =>
+                prev.map((s) => (s.id === id ? { ...s, readOnly: !s.readOnly } : s))
+              )
+            }
+            onDeleteSource={(id) =>
+              setBrainSources((prev) => prev.filter((s) => s.id !== id))
+            }
+            onPulseNode={(id) => {
+              setSelectedSourceId(id);
+              pulseNodes([id]);
+            }}
+          />
+        )}
+
+        {!isMinimizedHud && showAgendaWindow && (
+          <AgendaWindow
+            appointments={appointments}
+            position={positions.agenda}
+            width={Math.min(380, viewport.w - 20)}
+            height={Math.min(430, viewport.h - 140)}
+            zIndex={getZIndex('agenda')}
+            onMouseDown={(e) => startDrag(e, 'agenda')}
+            onClose={() => setShowAgendaWindow(false)}
+            onAddAppointment={(apt) => {
+              const created: Appointment = {
+                ...apt,
+                id: `apt-${Date.now()}`,
+                status: 'scheduled',
+                createdAt: new Date().toISOString(),
+              };
+              setAppointments((prev) => [...prev, created]);
+              appendMessage('SYSTEM', `Prenotato "${created.title}" per il ${created.date} alle ${created.time}.`);
+            }}
+            onToggleStatus={(id) =>
+              setAppointments((prev) =>
+                prev.map((a) =>
+                  a.id === id ? { ...a, status: a.status === 'done' ? 'scheduled' : 'done' } : a
+                )
+              )
+            }
+            onDeleteAppointment={(id) =>
+              setAppointments((prev) => prev.filter((a) => a.id !== id))
+            }
+          />
+        )}
+
+        {!isMinimizedHud && showReportsWindow && (
+          <ReportWindow
+            report={executiveReport}
+            tasks={businessTasks}
+            callLogs={callLogs}
+            phoneNumber={userPhoneNumber}
+            phoneBridgeStatus={phoneBridgeStatus}
+            phoneCallFeedback={phoneCallFeedback}
+            isCalling={isCallingPhone}
+            position={positions.reports}
+            width={Math.min(400, viewport.w - 20)}
+            height={Math.min(500, viewport.h - 140)}
+            zIndex={getZIndex('reports')}
+            onMouseDown={(e) => startDrag(e, 'reports')}
+            onClose={() => setShowReportsWindow(false)}
+            onChangePhoneNumber={setUserPhoneNumber}
+            onTestCall={() => {
+              void launchPhoneCall(
+                `Briefing richiesto: ${executiveReport.tasks.open} attività aperte. ${executiveReport.appointments.nextBriefing}`,
+                'urgent'
+              );
+            }}
+            onAddTask={(title, priority) =>
+              setBusinessTasks((prev) => [
+                { id: `tsk-${Date.now()}`, title, priority, done: false, createdAt: new Date().toISOString() },
+                ...prev,
+              ])
+            }
+            onToggleTask={(id) =>
+              setBusinessTasks((prev) => prev.map((t) => (t.id === id ? { ...t, done: !t.done } : t)))
+            }
+            onDeleteTask={(id) =>
+              setBusinessTasks((prev) => prev.filter((t) => t.id !== id))
+            }
+          />
+        )}
+
+        {/* Bottom Tools Dock */}
+        <ToolsModule
+          isConnected={isConnected}
+          isMuted={isMuted}
+          isVideoOn={isVideoOn}
+          isHandTrackingEnabled={isHandTrackingEnabled}
+          showSettings={showSettings}
+          showKasaWindow={showKasaWindow}
+          showPrinterWindow={showPrinterWindow}
+          showCadWindow={showCadWindow}
+          showBrowserWindow={showBrowserWindow}
+          showSourcesWindow={showSourcesWindow}
+          showAgendaWindow={showAgendaWindow}
+          showReportsWindow={showReportsWindow}
+          subtitlesEnabled={subtitlesEnabled}
+          isModularMode={isModularMode}
+          activeDragElement={activeDragElement}
+          position={positions.tools}
+          zIndex={getZIndex('tools')}
+          onMouseDown={(e) => startDrag(e, 'tools')}
+          onTogglePower={() => {
+            setIsConnected((v) => {
+              const next = !v;
+              if (!next) setIsMuted(true);
+              appendMessage('SYSTEM', next ? 'J.A.R.V.I.S core powered ON.' : 'J.A.R.V.I.S core placed in STANDBY.');
+              return next;
+            });
+          }}
+          onToggleMute={() => setIsMuted((v) => !v)}
+          onToggleVideo={() => setIsVideoOn((v) => !v)}
+          onToggleSettings={() => setShowSettings((v) => !v)}
+          onToggleHand={() => {
+            setIsHandTrackingEnabled((v) => {
+              const next = !v;
+              if (next && !isVideoOn) setIsVideoOn(true);
+              return next;
+            });
+          }}
+          onToggleKasa={() => {
+            setShowKasaWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('kasa');
+              return next;
+            });
+          }}
+          onTogglePrinter={() => {
+            setShowPrinterWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('printer');
+              return next;
+            });
+          }}
+          onToggleCad={() => {
+            setShowCadWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('cad');
+              return next;
+            });
+          }}
+          onToggleBrowser={() => {
+            setShowBrowserWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('browser');
+              return next;
+            });
+          }}
+          onToggleSources={() => {
+            setShowSourcesWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('sources');
+              return next;
+            });
+          }}
+          onToggleAgenda={() => {
+            setShowAgendaWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('agenda');
+              return next;
+            });
+          }}
+          onToggleReports={() => {
+            setShowReportsWindow((v) => {
+              const next = !v;
+              if (next) bringToFront('reports');
+              return next;
+            });
+          }}
+          onToggleSubtitles={() => setSubtitlesEnabled((v) => !v)}
+        />
+      </main>
+
+      {/* Settings Drawer */}
+      {showSettings && (
+        <SettingsWindow
+          settings={settings}
+          projects={Object.keys(projects)}
+          currentProject={currentProject}
+          isModularMode={isModularMode}
+          micDevices={micDevices}
+          speakerDevices={speakerDevices}
+          webcamDevices={webcamDevices}
+          selectedMicId={selectedMicId}
+          selectedSpeakerId={selectedSpeakerId}
+          selectedWebcamId={selectedWebcamId}
+          selectedLiveVoice={selectedLiveVoice}
+          onSelectLiveVoice={(voice) => {
+            setSelectedLiveVoice(voice);
+            localStorage.setItem('jarvisLiveVoice', voice);
+            appendMessage('SYSTEM', `Voce Live impostata su "${voice}".`);
+          }}
+          onSelectMic={(id) => {
+            setSelectedMicId(id);
+            localStorage.setItem('selectedMicId', id);
+          }}
+          onSelectSpeaker={(id) => {
+            setSelectedSpeakerId(id);
+            localStorage.setItem('selectedSpeakerId', id);
+          }}
+          onSelectWebcam={(id) => {
+            setSelectedWebcamId(id);
+            localStorage.setItem('selectedWebcamId', id);
+          }}
+          onUpdateSettings={updateSettings}
+          onTogglePermission={togglePermission}
+          onToggleModularMode={() => setIsModularMode((v) => !v)}
+          onCreateProject={(rawName) => {
+            const name = sanitizeProjectName(rawName);
+            setProjects((prev) => ({ ...prev, [name]: prev[name] ?? makeDefaultProject(name) }));
+            setCurrentProject(name);
+            setBrainSources((prev) => {
+              if (prev.length >= MAX_BRAIN_NODES || prev.some((s) => s.category === 'project' && s.name.toLowerCase() === name.toLowerCase())) {
+                return prev;
+              }
+              const nextNode: BrainSourceNode = {
+                id: `src-proj-${name}-${Date.now()}`,
+                name,
+                category: 'project',
+                pathOrRef: `Projects/${name}`,
+                summary: 'Progetto collegato automaticamente alla rete neurale.',
+                enabled: true,
+                readOnly: false,
+                addedAt: new Date().toISOString(),
+              };
+              pulseNodes([nextNode.id]);
+              return [...prev, nextNode];
+            });
+            appendMessage('SYSTEM', `Created & linked project "${name}".`);
+          }}
+          onSwitchProject={(name) => {
+            setCurrentProject(name);
+            appendMessage('SYSTEM', `Switched project to "${name}".`);
+          }}
+          onMemoryUpload={(filename, content) => {
+            setProjects((prev) => {
+              const proj = prev[currentProject] ?? makeDefaultProject(currentProject);
+              return {
+                ...prev,
+                [currentProject]: {
+                  ...proj,
+                  memories: [...proj.memories, { name: filename, content, savedAt: new Date().toISOString() }],
+                },
+              };
+            });
+            appendMessage('SYSTEM', `Uploaded memory "${filename}" into project ${currentProject}.`);
+          }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {/* Confirmation, Call Alert & Memory Modals */}
+      <CallAlertOverlay
+        call={activeCall}
+        onAnswer={(call) => {
+          setCallLogs((prev) =>
+            prev.map((c) => (c.id === call.id ? { ...c, status: 'answered' } : c))
+          );
+          appendMessage('ADA', `Chiamata attiva: ${call.reason}`);
+          speakText(call.reason, true);
+        }}
+        onDecline={(call) => {
+          setCallLogs((prev) =>
+            prev.map((c) => (c.id === call.id && c.status === 'ringing' ? { ...c, status: 'declined' } : c))
+          );
+          setActiveCall(null);
+        }}
+      />
+      <ConfirmationPopup request={confirmationRequest} onConfirm={handleConfirmTool} onDeny={handleDenyTool} />
+      <MemoryPrompt
+        isOpen={showMemoryPrompt}
+        onConfirm={handleSaveMemory}
+        onDeny={handleResetSession}
+        onCancel={() => setShowMemoryPrompt(false)}
+      />
+    </div>
+  );
+}

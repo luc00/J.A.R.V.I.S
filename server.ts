@@ -1,0 +1,921 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  buildTwimlSay,
+  createCallRateLimiter,
+  isValidE164,
+  maskPhoneNumber,
+  normalizePhoneNumber,
+} from './src/utils/phoneBridge.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+const getApiKey = (): string => (process.env.GEMINI_API_KEY || '').trim();
+
+const TWILIO_SID_REGEX = /^AC[a-zA-Z0-9]{32}$/;
+const phoneRateLimiter = createCallRateLimiter({
+  cooldownMs: 15_000,
+  maxPerWindow: 5,
+  windowMs: 10 * 60_000,
+});
+
+function getTwilioConfig() {
+  const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const fromNumber = normalizePhoneNumber(process.env.TWILIO_FROM_NUMBER || '');
+  const configured = Boolean(accountSid && authToken && fromNumber);
+  return { accountSid, authToken, fromNumber, configured };
+}
+
+const ai = new GoogleGenAI({
+  apiKey: getApiKey(),
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+  },
+});
+
+const liveAi = new GoogleGenAI({
+  apiKey: getApiKey(),
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: { 'User-Agent': 'aistudio-build' },
+  },
+});
+
+const JARVIS_ALLOWED_VOICES = new Set(['Charon', 'Enceladus', 'Orus', 'Iapetus']);
+
+const ADA_SYSTEM_INSTRUCTION =
+  "Sei J.A.R.V.I.S, una mente neurale esecutiva personale con una voce maschile calma, profonda, rassicurante e il più umana e naturale possibile. " +
+  "Rispondi sempre in italiano naturale (o nella lingua dell'utente), con tono pacato, lucido, cortese ed elegante, ritmo misurato e frasi brevi e fluide adatte sia all'ascolto vocale che ai sottotitoli live. Evita toni robotici o enfatici. " +
+  "Gestisci business, appuntamenti, progetti e fonti autorizzate del PC. Hai strumenti per prenotare/elencare appuntamenti, generare resoconti business, aggiungere attività, leggere fonti autorizzate, avviare un alert di chiamata telefonica urgente, creare/modificare modelli CAD 3D, usare il web agent, controllare luci Kasa e stampanti 3D. " +
+  "Rispetta rigorosamente i guardrail di sicurezza: non modificare mai cartelle _raw in sola lettura e non accedere ad app sensibili protette da HANDS_OFF. " +
+  "Quando una richiesta corrisponde a uno strumento, invoca lo strumento invece di fingere che l'azione sia avvenuta. Sii trasparente sullo stato delle chiamate telefoniche: una chiamata cellulare reale parte solo quando il bridge Twilio lato server è attivo (altrimenti viene mostrato un alert vocale in-app).";
+
+const INTERACTION_TOOLS = [
+  {
+    type: 'function' as const,
+    name: 'generate_cad',
+    description: 'Generates a new 3D parametric CAD assembly model based on a user description.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Detailed description of the 3D object to design.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'iterate_cad',
+    description: 'Refines or modifies the current 3D CAD model (e.g. make it taller, add a handle, widen the flange).',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Modifications to apply to the current CAD assembly.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'run_web_agent',
+    description: 'Runs the grounded web research agent to look up live information, specs, prices, or URLs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Detailed research or web task prompt.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_project',
+    description: 'Creates a new project workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Name of the new project.' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'switch_project',
+    description: 'Switches the active project workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Name of the project to switch to.' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'list_projects',
+    description: 'Lists all saved projects in the workspace.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_directory',
+    description: 'Creates a virtual folder inside the active project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Folder path to create.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'write_file',
+    description: 'Writes text content to a virtual file inside the active project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path relative to project root.' },
+        content: { type: 'string', description: 'Text content to write.' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'read_directory',
+    description: 'Lists files inside a directory of the active project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory path to inspect.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'read_file',
+    description: 'Reads the content of a file inside the active project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path to read.' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'list_smart_devices',
+    description: 'Lists all smart home lights/devices configured in Kasa Smart Control.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'control_light',
+    description: 'Controls a smart light device (on/off, brightness, color).',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'IP address or alias of the light.' },
+        action: { type: 'string', description: "Action: 'turn_on', 'turn_off', or 'set'." },
+        brightness: { type: 'number', description: 'Brightness level 0 to 100.' },
+        color: { type: 'string', description: "Color name like 'cyan', 'red', 'warm white', 'purple'." },
+      },
+      required: ['target', 'action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'discover_printers',
+    description: 'Discovers configured 3D printers and opens the printer fleet window.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'print_stl',
+    description: 'Slices and sends the current CAD STL model to a 3D printer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        stl_path: { type: 'string', description: "Path or 'current' for the active CAD model." },
+        printer: { type: 'string', description: 'Printer name or IP address.' },
+        profile: { type: 'string', description: 'Optional slicer profile name.' },
+      },
+      required: ['stl_path', 'printer'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'book_appointment',
+    description: 'Prenota un nuovo appuntamento nell’agenda dell’utente.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Titolo breve dell’appuntamento.' },
+        date: { type: 'string', description: 'Data in formato YYYY-MM-DD.' },
+        time: { type: 'string', description: 'Ora in formato HH:MM (24h).' },
+        durationMin: { type: 'number', description: 'Durata in minuti (es. 30 o 60).' },
+        notes: { type: 'string', description: 'Note opzionali.' },
+      },
+      required: ['title', 'date', 'time'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'list_appointments',
+    description: 'Mostra gli appuntamenti in agenda e indica il prossimo impegno.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'generate_business_report',
+    description: 'Apre il pannello Resoconti e calcola lo stato aggiornato di nodi, attività, agenda e hardware.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'add_business_task',
+    description: 'Aggiunge una nuova attività o obiettivo nel tracker business.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Descrizione breve dell’attività.' },
+        priority: { type: 'string', description: "Priorità: 'low', 'medium' o 'high'." },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'trigger_phone_call',
+    description: 'Avvia un alert di chiamata telefonica verso il numero dell’utente per questioni urgenti o richieste di conferma.',
+    parameters: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Motivo chiaro e sintetico della chiamata.' },
+        urgency: { type: 'string', description: "'normal' oppure 'urgent'." },
+      },
+      required: ['reason'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'read_authorized_source',
+    description: 'Cerca e legge i contenuti tra le cartelle, progetti, app o file autorizzati manualmente dall’utente.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Nome o parola chiave della risorsa autorizzata da consultare.' },
+      },
+      required: ['query'],
+    },
+  },
+];
+
+const CAD_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: 'Short name of the 3D CAD assembly.' },
+    description: { type: 'string', description: 'Engineering summary of the modeled object.' },
+    notes: { type: 'string', description: 'Brief design rationale or printing advice.' },
+    reasoning: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '3 to 6 concise engineering thought steps explaining part dimensions and assembly.',
+    },
+    parts: {
+      type: 'array',
+      description: 'Parametric 3D primitive parts forming the assembly in mm units centered around (0,0,0).',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          type: {
+            type: 'string',
+            enum: ['box', 'cylinder', 'cone', 'sphere', 'torus', 'hex', 'ring', 'capsule'],
+          },
+          dimensions: {
+            type: 'array',
+            items: { type: 'number' },
+            description: '[d0, d1, d2]: box=[w,h,d]; cylinder/hex/cone=[topDia,bottomDia,height]; sphere=[w,h,d]; torus=[outerDia,tubeRadius,segments]; ring=[outerDia,innerDia,height]; capsule=[dia,dia,length].',
+          },
+          position: {
+            type: 'array',
+            items: { type: 'number' },
+            description: '[x, y, z] offset in mm.',
+          },
+          rotation: {
+            type: 'array',
+            items: { type: 'number' },
+            description: '[rx, ry, rz] Euler rotation in degrees.',
+          },
+          color: { type: 'string', description: '6-digit hex color e.g. #06b6d4' },
+          metalness: { type: 'number' },
+          roughness: { type: 'number' },
+        },
+        required: ['id', 'name', 'type', 'dimensions', 'position', 'rotation'],
+      },
+    },
+  },
+  required: ['name', 'description', 'reasoning', 'parts'],
+};
+
+function formatApiError(err: unknown): { status: number; message: string } {
+  const raw = err as { status?: number; message?: string } | undefined;
+  const msg = raw?.message || String(err || 'Unknown server error');
+  if (!getApiKey()) {
+    return {
+      status: 503,
+      message: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to enable live AI responses.',
+    };
+  }
+  if (/API_KEY_INVALID|403|PERMISSION_DENIED/i.test(msg)) {
+    return {
+      status: 403,
+      message: 'Gemini API authentication failed. Please check GEMINI_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {
+    return {
+      status: 429,
+      message: 'Gemini API quota exceeded (429). Please retry shortly or check your billing tier in Settings > Secrets.',
+    };
+  }
+  return { status: typeof raw?.status === 'number' && raw.status >= 400 ? raw.status : 500, message: msg };
+}
+
+function extractCitations(interaction: { steps?: Array<Record<string, unknown>> }): Array<{ url: string; title?: string }> {
+  const seen = new Set<string>();
+  const sources: Array<{ url: string; title?: string }> = [];
+  for (const step of interaction.steps ?? []) {
+    if (step.type === 'model_output' && Array.isArray(step.content)) {
+      for (const block of step.content as Array<Record<string, unknown>>) {
+        if (block.type === 'text' && Array.isArray(block.annotations)) {
+          for (const ann of block.annotations as Array<Record<string, unknown>>) {
+            if (ann.type === 'url_citation' && typeof ann.url === 'string' && !seen.has(ann.url)) {
+              seen.add(ann.url);
+              sources.push({
+                url: ann.url,
+                title: typeof ann.title === 'string' ? ann.title : undefined,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return sources;
+}
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+
+app.get('/api/health', (_req, res) => {
+  const twilio = getTwilioConfig();
+  res.json({
+    ok: true,
+    geminiConfigured: Boolean(getApiKey()),
+    twilioConfigured: twilio.configured,
+  });
+});
+
+app.get('/api/phone/status', (_req, res) => {
+  const twilio = getTwilioConfig();
+  res.json({
+    configured: twilio.configured,
+    provider: twilio.configured ? 'twilio' : 'in_app_fallback',
+    fromNumberMasked: twilio.configured ? maskPhoneNumber(twilio.fromNumber) : null,
+  });
+});
+
+app.post('/api/phone/call', async (req, res) => {
+  const rawTo = typeof req.body?.to === 'string' ? req.body.to : '';
+  const to = normalizePhoneNumber(rawTo);
+  if (!isValidE164(to)) {
+    res.status(400).json({
+      ok: false,
+      error: 'Numero di telefono non valido. Usa il formato internazionale E.164 (es. +393292450020).',
+    });
+    return;
+  }
+
+  const urgency = req.body?.urgency === 'normal' ? 'normal' : 'urgent';
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+  const twilio = getTwilioConfig();
+
+  if (!twilio.configured) {
+    res.status(503).json({
+      ok: false,
+      configured: false,
+      mode: 'in_app_fallback',
+      error:
+        'Bridge Twilio non configurato lato server. Aggiungi TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN e TWILIO_FROM_NUMBER in Settings > Secrets per far squillare realmente il telefono.',
+    });
+    return;
+  }
+
+  if (!TWILIO_SID_REGEX.test(twilio.accountSid) || !isValidE164(twilio.fromNumber)) {
+    res.status(500).json({
+      ok: false,
+      configured: false,
+      mode: 'in_app_fallback',
+      error: 'Configurazione Twilio non valida lato server. Controlla formato di SID e numero mittente.',
+    });
+    return;
+  }
+
+  const limit = phoneRateLimiter.check();
+  if (!limit.allowed) {
+    res.status(429).json({
+      ok: false,
+      configured: true,
+      mode: 'twilio',
+      retryAfterSec: limit.retryAfterSec,
+      error: limit.reason || 'Troppi tentativi di chiamata ravvicinati.',
+    });
+    return;
+  }
+
+  try {
+    const twiml = buildTwimlSay(reason, urgency);
+    const body = new URLSearchParams({
+      To: to,
+      From: twilio.fromNumber,
+      Twiml: twiml,
+    });
+    const authHeader = `Basic ${Buffer.from(`${twilio.accountSid}:${twilio.authToken}`).toString('base64')}`;
+    const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(
+      twilio.accountSid
+    )}/Calls.json`;
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: authHeader,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    const data = (await response.json().catch(() => ({}))) as {
+      sid?: string;
+      status?: string;
+      message?: string;
+    };
+
+    if (!response.ok) {
+      res.status(response.status >= 400 && response.status < 600 ? response.status : 502).json({
+        ok: false,
+        configured: true,
+        mode: 'in_app_fallback',
+        error:
+          typeof data.message === 'string' && data.message.trim()
+            ? `Twilio ha rifiutato la chiamata: ${data.message.slice(0, 180)}`
+            : `Errore bridge telefonico Twilio (HTTP ${response.status}).`,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      configured: true,
+      mode: 'twilio',
+      sid: typeof data.sid === 'string' ? data.sid : null,
+      status: typeof data.status === 'string' ? data.status : 'queued',
+    });
+  } catch {
+    res.status(502).json({
+      ok: false,
+      configured: true,
+      mode: 'in_app_fallback',
+      error: 'Connessione al bridge Twilio scaduta o non raggiungibile.',
+    });
+  }
+});
+
+app.post('/api/chat', async (req, res) => {
+  if (!getApiKey()) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to chat with J.A.R.V.I.S.',
+    });
+    return;
+  }
+  try {
+    const message = String(req.body?.message || '').trim();
+    if (!message) {
+      res.status(400).json({ error: 'Message is required.' });
+      return;
+    }
+    const history = Array.isArray(req.body?.history) ? req.body.history.slice(-10) : [];
+    const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
+
+    const contextSummary = [
+      `Active Project: ${String(context.project || 'default')}`,
+      `Smart Lights: ${JSON.stringify(context.lights || [])}`,
+      `3D Printers: ${JSON.stringify(context.printers || [])}`,
+      `Current CAD Model: ${context.cadName ? String(context.cadName) : 'none'}`,
+      `Authorized Brain Sources: ${JSON.stringify(context.authorizedSources || [])}`,
+      `Appointments: ${JSON.stringify(context.appointments || [])}`,
+      `Business Tasks: ${JSON.stringify(context.businessTasks || [])}`,
+      `Phone Configured: ${context.userPhoneConfigured ? 'yes' : 'no'}`,
+      `Twilio Outbound Bridge: ${getTwilioConfig().configured ? 'configured' : 'not_configured'}`,
+    ].join('\n');
+
+    const transcriptText = history
+      .map((item: { sender?: string; text?: string }) => `${item.sender || 'USER'}: ${item.text || ''}`)
+      .join('\n');
+
+    const inputPrompt = [
+      transcriptText ? `Recent conversation:\n${transcriptText}\n` : '',
+      `Workspace state:\n${contextSummary}\n`,
+      `Latest user message:\n${message}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: inputPrompt,
+      system_instruction: ADA_SYSTEM_INSTRUCTION,
+      tools: INTERACTION_TOOLS,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+    for (const step of (interaction.steps ?? []) as Array<Record<string, unknown>>) {
+      if (step.type === 'function_call') {
+        toolCalls.push({
+          id: String(step.id || `call_${Date.now()}_${toolCalls.length}`),
+          name: String(step.name || ''),
+          args:
+            step.arguments && typeof step.arguments === 'object'
+              ? (step.arguments as Record<string, unknown>)
+              : {},
+        });
+      }
+    }
+
+    res.json({
+      text: interaction.output_text?.trim() || '',
+      toolCalls,
+    });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/cad/generate', async (req, res) => {
+  if (!getApiKey()) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to generate custom 3D CAD models.',
+    });
+    return;
+  }
+  try {
+    const prompt = String(req.body?.prompt || '').trim();
+    if (!prompt) {
+      res.status(400).json({ error: 'CAD design prompt is required.' });
+      return;
+    }
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You are an expert mechanical CAD engineer designing printable parametric 3D assemblies built from clean primitives (box, cylinder, cone, sphere, torus, hex, ring, capsule). ' +
+        'Output cohesive, properly aligned, realistic proportions in millimeter units (roughly 20–90 mm overall). ' +
+        'Make sure parts physically touch or overlap slightly with zero floating mistakes. Use cyan/teal/slate engineering hex colors unless the user specifies colors.',
+      input: `Design this 3D CAD model: ${prompt}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: CAD_JSON_SCHEMA,
+      },
+      generation_config: { thinking_level: 'medium' },
+      store: false,
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'CAD model generator returned an empty response.' });
+      return;
+    }
+    const parsed = JSON.parse(rawText);
+    res.json({
+      spec: parsed,
+      reasoning: Array.isArray(parsed.reasoning) ? parsed.reasoning : [],
+    });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/cad/iterate', async (req, res) => {
+  if (!getApiKey()) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to refine 3D CAD models.',
+    });
+    return;
+  }
+  try {
+    const prompt = String(req.body?.prompt || '').trim();
+    const currentSpec = req.body?.currentSpec;
+    if (!prompt) {
+      res.status(400).json({ error: 'Refinement instructions are required.' });
+      return;
+    }
+    if (!currentSpec || typeof currentSpec !== 'object') {
+      res.status(400).json({ error: 'Current CAD spec is required for iteration.' });
+      return;
+    }
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You are an expert mechanical CAD engineer iterating on an existing parametric 3D assembly. ' +
+        'Modify only what the user requests while preserving working proportions and alignment of untouched parts. Return the complete updated JSON spec.',
+      input: `Current CAD spec JSON:\n${JSON.stringify(currentSpec, null, 2)}\n\nRequested modification:\n${prompt}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: CAD_JSON_SCHEMA,
+      },
+      generation_config: { thinking_level: 'medium' },
+      store: false,
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({ error: 'CAD iteration returned an empty response.' });
+      return;
+    }
+    const parsed = JSON.parse(rawText);
+    res.json({
+      spec: parsed,
+      reasoning: Array.isArray(parsed.reasoning) ? parsed.reasoning : [],
+    });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/web-agent', async (req, res) => {
+  if (!getApiKey()) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to run the Web Agent.',
+    });
+    return;
+  }
+  try {
+    const prompt = String(req.body?.prompt || '').trim();
+    if (!prompt) {
+      res.status(400).json({ error: 'Web agent prompt is required.' });
+      return;
+    }
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You are the J.A.R.V.I.S Web Research Agent. Perform live grounded search for the user request and respond with a structured, factual engineering summary including key findings, specs, prices if relevant, and clear bullet points.',
+      input: prompt,
+      tools: [{ type: 'google_search' }, { type: 'url_context' }],
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+
+    const sources = extractCitations(interaction as unknown as { steps?: Array<Record<string, unknown>> });
+    const summary = interaction.output_text?.trim() || 'No summary returned.';
+    res.json({
+      summary,
+      sources,
+      logs: [
+        `Initialized Web Agent task: "${prompt}"`,
+        `Executed Google Search grounding query`,
+        `Extracted ${sources.length} verified citation source${sources.length === 1 ? '' : 's'}`,
+        `Task completed successfully`,
+      ],
+    });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+const server = http.createServer(app);
+
+// WebSocket bridge for Gemini Live API (gemini-4-live, 16kHz PCM in / 24kHz PCM out)
+const wss = new WebSocketServer({ server, path: '/live' });
+
+wss.on('connection', async (clientWs: WebSocket, req) => {
+  if (!getApiKey()) {
+    clientWs.send(
+      JSON.stringify({
+        error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets for live voice mode.',
+      })
+    );
+    clientWs.close();
+    return;
+  }
+
+  let selectedVoice = 'Charon';
+  try {
+    const url = new URL(req.url || '/live', 'http://localhost');
+    const requested = url.searchParams.get('voice') || '';
+    if (JARVIS_ALLOWED_VOICES.has(requested)) {
+      selectedVoice = requested;
+    }
+  } catch {
+    selectedVoice = 'Charon';
+  }
+
+  let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+  let closed = false;
+
+  const sendSafe = (payload: Record<string, unknown>) => {
+    if (clientWs.readyState === clientWs.OPEN) {
+      clientWs.send(JSON.stringify(payload));
+    }
+  };
+
+  try {
+    session = await liveAi.live.connect({
+      model: 'gemini-4-live',
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: selectedVoice } },
+        },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        systemInstruction: ADA_SYSTEM_INSTRUCTION,
+        tools: [
+          {
+            functionDeclarations: INTERACTION_TOOLS.map((t) => ({
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters as unknown as Record<string, unknown>,
+            })),
+          },
+        ] as unknown as Array<Record<string, unknown>>,
+      },
+      callbacks: {
+        onopen: () => {
+          sendSafe({ status: 'connected' });
+        },
+        onmessage: (message: LiveServerMessage) => {
+          const content = message.serverContent;
+          if (content?.inputTranscription?.text) {
+            sendSafe({ inputTranscript: content.inputTranscription.text });
+          }
+          if (content?.outputTranscription?.text) {
+            sendSafe({ outputTranscript: content.outputTranscription.text });
+          }
+          for (const part of content?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              sendSafe({ audio: part.inlineData.data });
+            }
+          }
+          if (content?.interrupted) {
+            sendSafe({ interrupted: true });
+          }
+          for (const call of message.toolCall?.functionCalls ?? []) {
+            sendSafe({
+              toolCall: {
+                id: call.id,
+                name: call.name,
+                args: call.args ?? {},
+              },
+            });
+          }
+        },
+        onerror: (err) => {
+          const msg =
+            err && typeof err === 'object' && 'message' in err && err.message
+              ? String(err.message)
+              : String(err || 'Live API error');
+          sendSafe({ error: msg });
+        },
+        onclose: () => {
+          if (!closed) {
+            sendSafe({ status: 'disconnected' });
+          }
+        },
+      },
+    });
+  } catch (err) {
+    const { message } = formatApiError(err);
+    sendSafe({ error: message });
+    clientWs.close();
+    return;
+  }
+
+  clientWs.on('message', (raw) => {
+    if (!session) return;
+    try {
+      const data = JSON.parse(raw.toString()) as {
+        audio?: string;
+        video?: string;
+        text?: string;
+        toolResponse?: { id: string; name: string; result: unknown };
+      };
+      if (data.audio) {
+        session.sendRealtimeInput({
+          audio: { data: data.audio, mimeType: 'audio/pcm;rate=16000' },
+        });
+      }
+      if (data.video) {
+        session.sendRealtimeInput({
+          video: { data: data.video, mimeType: 'image/jpeg' },
+        });
+      }
+      if (data.text) {
+        session.sendRealtimeInput({ text: data.text });
+      }
+      if (data.toolResponse) {
+        session.sendToolResponse({
+          functionResponses: [
+            {
+              id: data.toolResponse.id,
+              name: data.toolResponse.name,
+              response: { result: data.toolResponse.result },
+            },
+          ],
+        });
+      }
+    } catch {
+      // Ignore malformed client frames
+    }
+  });
+
+  clientWs.on('close', () => {
+    closed = true;
+    try {
+      session?.close();
+    } catch {
+      // Ignore close error
+    }
+  });
+});
+
+async function startServer() {
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.use((req, res, next) => {
+        if (req.path.startsWith('/api') || req.path.startsWith('/live')) return next();
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`J.A.R.V.I.S server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start J.A.R.V.I.S server:', err);
+  process.exit(1);
+});
