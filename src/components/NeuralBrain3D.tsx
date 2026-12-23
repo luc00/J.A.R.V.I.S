@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { AppWindow, FileText, Folder, FolderKanban, Lock } from 'lucide-react';
 import {
   MAX_BRAIN_NODES,
   type BrainSourceCategory,
@@ -884,26 +883,6 @@ export default function NeuralBrain3D({
           {!hoveredNode.enabled && <span className="ml-1.5 text-slate-400">• OFF</span>}
         </div>
       )}
-
-      {/* Quiet icon legend matching orbiting 3D sprites */}
-      <div className="pointer-events-none fixed top-[60px] left-4 z-[18] hidden xl:flex items-center gap-2.5 text-[9px] text-slate-600 bg-white/95 border border-slate-200 px-2.5 py-1 rounded-full shadow-xs">
-        <span className="inline-flex items-center gap-1">
-          <FolderKanban size={11} className="text-sky-600" /> Progetti
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <Folder size={11} className="text-teal-600" /> Cartelle
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <AppWindow size={11} className="text-blue-600" /> App
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <FileText size={11} className="text-emerald-600" /> File
-        </span>
-        <span className="inline-flex items-center gap-1 text-amber-700">
-          <Lock size={10} className="text-amber-600" /> _raw
-        </span>
-        <span className="text-slate-400">• Trascina 3D</span>
-      </div>
     </div>
   );
 }

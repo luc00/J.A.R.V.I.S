@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { Lightbulb, Printer } from 'lucide-react';
 import AgendaWindow from './components/AgendaWindow';
 import AssistantDrawer from './components/AssistantDrawer';
 import AuthLock from './components/AuthLock';
@@ -1635,28 +1634,6 @@ export default function App() {
               FPS: {fps}
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setShowPrinterWindow((v) => !v);
-              bringToFront('printer');
-            }}
-            className="hidden lg:flex items-center gap-1 text-[10px] text-sky-700 border border-sky-200 bg-sky-50 hover:bg-sky-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
-          >
-            <Printer size={10} />
-            <span>{printers.length} Printers</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowKasaWindow((v) => !v);
-              bringToFront('kasa');
-            }}
-            className="hidden lg:flex items-center gap-1 text-[10px] text-amber-700 border border-amber-200 bg-amber-50 hover:bg-amber-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
-          >
-            <Lightbulb size={10} />
-            <span>{kasaDevices.filter((d) => d.is_on).length} Active</span>
-          </button>
         </div>
 
         {/* Center Mic Audio Waveform */}
