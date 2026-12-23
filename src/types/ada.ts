@@ -9,7 +9,8 @@ export type WindowId =
   | 'printer'
   | 'sources'
   | 'agenda'
-  | 'reports';
+  | 'reports'
+  | 'knowledge';
 
 export interface Position {
   x: number;
@@ -131,7 +132,10 @@ export type ToolId =
   | 'generate_business_report'
   | 'trigger_phone_call'
   | 'add_business_task'
-  | 'read_authorized_source';
+  | 'read_authorized_source'
+  | 'save_user_fact'
+  | 'update_user_profile'
+  | 'list_missing_info';
 
 export type ToolPermissions = Record<ToolId, boolean>;
 

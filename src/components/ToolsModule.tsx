@@ -1,6 +1,7 @@
 import type { MouseEvent } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Box,
   Calendar,
   Globe,
@@ -31,6 +32,8 @@ interface ToolsModuleProps {
   showSourcesWindow: boolean;
   showAgendaWindow: boolean;
   showReportsWindow: boolean;
+  showKnowledgeWindow: boolean;
+  missingCriticalCount: number;
   subtitlesEnabled: boolean;
   isModularMode: boolean;
   activeDragElement: string | null;
@@ -47,6 +50,7 @@ interface ToolsModuleProps {
   onToggleSources: () => void;
   onToggleAgenda: () => void;
   onToggleReports: () => void;
+  onToggleKnowledge: () => void;
   onToggleSubtitles: () => void;
   onMouseDown: (e: MouseEvent<HTMLDivElement>) => void;
   zIndex: number;
@@ -65,6 +69,8 @@ export default function ToolsModule({
   showSourcesWindow,
   showAgendaWindow,
   showReportsWindow,
+  showKnowledgeWindow,
+  missingCriticalCount,
   subtitlesEnabled,
   isModularMode,
   activeDragElement,
@@ -81,6 +87,7 @@ export default function ToolsModule({
   onToggleSources,
   onToggleAgenda,
   onToggleReports,
+  onToggleKnowledge,
   onToggleSubtitles,
   onMouseDown,
   zIndex,
@@ -258,6 +265,27 @@ export default function ToolsModule({
           }`}
         >
           <Network size={18} />
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleKnowledge}
+          aria-label="Apri Memoria, Profilo e Info Mancanti"
+          aria-pressed={showKnowledgeWindow}
+          title="Cosa sa J.A.R.V.I.S"
+          className={`relative p-2 sm:p-2.5 rounded-full border transition-all duration-150 cursor-pointer ${
+            showKnowledgeWindow
+              ? 'border-sky-500 bg-sky-50 text-sky-700 hover:bg-sky-100'
+              : idleBtn
+          }`}
+        >
+          <BookOpen size={18} />
+          {missingCriticalCount > 0 && !showKnowledgeWindow && (
+            <span
+              className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white"
+              aria-hidden="true"
+            />
+          )}
         </button>
 
         <button

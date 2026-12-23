@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { Calendar, Clock, Lightbulb, Minus, Network, Printer, RotateCcw, X } from 'lucide-react';
+import { Lightbulb, Printer } from 'lucide-react';
 import AgendaWindow from './components/AgendaWindow';
 import AssistantDrawer from './components/AssistantDrawer';
 import AuthLock from './components/AuthLock';
@@ -8,8 +8,10 @@ import BrainSourcesWindow from './components/BrainSourcesWindow';
 import BrowserWindow from './components/BrowserWindow';
 import CadWindow from './components/CadWindow';
 import CallAlertOverlay from './components/CallAlertOverlay';
+import ClickRippleLayer from './components/ClickRippleLayer';
 import ConfirmationPopup from './components/ConfirmationPopup';
 import KasaWindow from './components/KasaWindow';
+import KnowledgeWindow, { type KnowledgeTab } from './components/KnowledgeWindow';
 import MemoryPrompt from './components/MemoryPrompt';
 import NeuralBrain3D from './components/NeuralBrain3D';
 import PrinterWindow from './components/PrinterWindow';
@@ -41,7 +43,22 @@ import {
   searchAuthorizedSources,
   type BrainSourceNode,
 } from './features/jarvis_abilities/secondbrain';
+import {
+  prepareSourcesForStorage,
+  searchFoldersForPrompt,
+} from './features/jarvis_abilities/folderReader';
+import {
+  analyzeKnowledgeGaps,
+  buildProfilePromptContext,
+  DEFAULT_USER_PROFILE,
+  normalizeUserProfile,
+  type FactCategory,
+  type KnowledgeFact,
+  type ProfileFieldKey,
+  type UserKnowledgeProfile,
+} from './features/jarvis_abilities/userProfile';
 import { useLiveVoice } from './hooks/useLiveVoice';
+import { appendTranscriptChunk } from './utils/audioResample';
 import { isValidE164, normalizePhoneNumber } from './utils/phoneBridge';
 import {
   CALM_MALE_TTS_CONFIG,
@@ -95,6 +112,8 @@ interface SavedWorkspace {
   businessTasks?: BusinessTask[];
   callLogs?: PhoneCallEvent[];
   userPhoneNumber?: string;
+  userProfile?: UserKnowledgeProfile;
+  knowledgeFacts?: KnowledgeFact[];
   subtitlesEnabled?: boolean;
   ttsEnabled?: boolean;
 }
@@ -127,13 +146,15 @@ function loadWorkspace(): SavedWorkspace {
     businessTasks: DEFAULT_STARTER_TASKS,
     callLogs: [],
     userPhoneNumber: '+393292450020',
+    userProfile: DEFAULT_USER_PROFILE,
+    knowledgeFacts: [],
     subtitlesEnabled: true,
     ttsEnabled: false,
     messages: [
       {
         id: 'boot-1',
         sender: 'ADA',
-        text: 'J.A.R.V.I.S online. La rete neurale, le fonti autorizzate, l’agenda, i resoconti e i sottotitoli live sono pronti.',
+        text: 'Buongiorno, signore. Ho già caricato la rete neurale, le fonti e l’agenda: dimmi pure da dove vogliamo partire. Se vuoi che ti conosca meglio, apri "Cosa sa J.A.R.V.I.S" qui sotto e completa le info che mi mancano.',
         time: formatClockTime(),
       },
     ],
@@ -191,6 +212,8 @@ function loadWorkspace(): SavedWorkspace {
         typeof parsed.userPhoneNumber === 'string' && parsed.userPhoneNumber.trim().length > 0
           ? parsed.userPhoneNumber
           : '+393292450020',
+      userProfile: normalizeUserProfile(parsed.userProfile),
+      knowledgeFacts: Array.isArray(parsed.knowledgeFacts) ? parsed.knowledgeFacts : [],
       subtitlesEnabled: typeof parsed.subtitlesEnabled === 'boolean' ? parsed.subtitlesEnabled : true,
       ttsEnabled: typeof parsed.ttsEnabled === 'boolean' ? parsed.ttsEnabled : false,
     };
@@ -216,6 +239,7 @@ function computeInitialPositions(w: number, h: number): Record<WindowId, Positio
     sources: { x: isNarrow ? cx : Math.max(212, cx - 510), y: Math.max(305, h * 0.42) },
     agenda: { x: isNarrow ? cx : Math.min(w - 205, cx + 510), y: Math.max(280, h * 0.35) },
     reports: { x: isNarrow ? cx : Math.min(w - 215, cx + 500), y: Math.max(370, h * 0.52) },
+    knowledge: { x: isNarrow ? cx : Math.max(225, cx - 495), y: Math.max(310, h * 0.45) },
   };
 }
 
@@ -245,6 +269,12 @@ export default function App() {
       ? initial.userPhoneNumber
       : '+393292450020'
   );
+  const [userProfile, setUserProfile] = useState<UserKnowledgeProfile>(
+    initial.userProfile ?? DEFAULT_USER_PROFILE
+  );
+  const [knowledgeFacts, setKnowledgeFacts] = useState<KnowledgeFact[]>(
+    initial.knowledgeFacts ?? []
+  );
   const [phoneBridgeStatus, setPhoneBridgeStatus] = useState<PhoneBridgeStatus>({
     checking: true,
     configured: false,
@@ -261,6 +291,7 @@ export default function App() {
   const [isLocked, setIsLocked] = useState<boolean>(initial.settings.face_auth_enabled);
   const [isConnected, setIsConnected] = useState<boolean>(true);
   const [isMuted, setIsMuted] = useState<boolean>(true);
+  const [micBannerError, setMicBannerError] = useState<string | null>(null);
   const [isVideoOn, setIsVideoOn] = useState<boolean>(false);
   const [isHandTrackingEnabled, setIsHandTrackingEnabled] = useState<boolean>(false);
   const [isModularMode, setIsModularMode] = useState<boolean>(false);
@@ -273,14 +304,14 @@ export default function App() {
   const [showSourcesWindow, setShowSourcesWindow] = useState<boolean>(false);
   const [showAgendaWindow, setShowAgendaWindow] = useState<boolean>(false);
   const [showReportsWindow, setShowReportsWindow] = useState<boolean>(false);
+  const [showKnowledgeWindow, setShowKnowledgeWindow] = useState<boolean>(false);
+  const [knowledgeTab, setKnowledgeTab] = useState<KnowledgeTab>('missing');
   const [showChatDrawer, setShowChatDrawer] = useState<boolean>(false);
-  const [lastSeenMessageCount, setLastSeenMessageCount] = useState<number>(initial.messages.length);
   const [showMemoryPrompt, setShowMemoryPrompt] = useState<boolean>(false);
   const [isMinimizedHud, setIsMinimizedHud] = useState<boolean>(false);
 
   const [inputValue, setInputValue] = useState<string>('');
   const [isChatBusy, setIsChatBusy] = useState<boolean>(false);
-  const [currentTime, setCurrentTime] = useState<Date>(() => new Date());
 
   // CAD state
   const activeProject = projects[currentProject] ?? projects.default ?? makeDefaultProject('default');
@@ -355,11 +386,14 @@ export default function App() {
     'sources',
     'agenda',
     'reports',
+    'knowledge',
   ]);
   const [activeDragElement, setActiveDragElement] = useState<WindowId | null>(null);
   const dragOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const slicerTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+  const liveTurnSenderRef = useRef<'USER' | 'ADA' | null>(null);
+  const liveTurnMsgIdRef = useRef<string | null>(null);
   const loopGuardRef = useRef<LoopGuard>(new LoopGuard({ maxRepeats: 3, windowMs: 25_000 }));
 
   const pulseNodes = useCallback((ids: string[]) => {
@@ -411,11 +445,13 @@ export default function App() {
         kasaDevices,
         printers,
         messages: messages.slice(-60),
-        brainSources,
+        brainSources: prepareSourcesForStorage(brainSources),
         appointments,
         businessTasks,
         callLogs: callLogs.slice(0, 30),
         userPhoneNumber,
+        userProfile,
+        knowledgeFacts: knowledgeFacts.slice(0, 120),
         subtitlesEnabled,
         ttsEnabled,
       };
@@ -435,15 +471,11 @@ export default function App() {
     businessTasks,
     callLogs,
     userPhoneNumber,
+    userProfile,
+    knowledgeFacts,
     subtitlesEnabled,
     ttsEnabled,
   ]);
-
-  // Clock tick
-  useEffect(() => {
-    const id = window.setInterval(() => setCurrentTime(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   // Responsive resize recentering
   useEffect(() => {
@@ -457,8 +489,8 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Enumerate A/V devices
-  useEffect(() => {
+  // Enumerate A/V devices and keep list fresh when headsets/mics connect or permissions change
+  const refreshMediaDevices = useCallback(() => {
     navigator.mediaDevices
       ?.enumerateDevices()
       .then((list) => {
@@ -468,6 +500,16 @@ export default function App() {
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    refreshMediaDevices();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    md.addEventListener('devicechange', refreshMediaDevices);
+    return () => {
+      md.removeEventListener('devicechange', refreshMediaDevices);
+    };
+  }, [refreshMediaDevices]);
 
   const appendMessage = useCallback(
     (sender: ChatMessage['sender'], text: string, options?: { toolCall?: string; error?: boolean }) => {
@@ -612,7 +654,7 @@ export default function App() {
         }));
         appendMessage(
           'ADA',
-          `CAD assembly "${sanitized.name}" ready (${sanitized.parts.length} parts), Sir.`,
+          `Ho preparato il modello CAD "${sanitized.name}" (${sanitized.parts.length} parti).`,
           { toolCall: mode === 'generate' ? 'generate_cad' : 'iterate_cad' }
         );
       } catch (err) {
@@ -754,7 +796,7 @@ export default function App() {
           );
           appendMessage(
             'ADA',
-            `Slicing complete. Dispatched "${safeFile}" to ${printerName}, Sir.`,
+            `Slicing completato. Ho inviato "${safeFile}" a ${printerName}.`,
             { toolCall: 'print_stl' }
           );
         }
@@ -762,6 +804,51 @@ export default function App() {
     },
     [activeProject.cadSpec, appendMessage, bringToFront]
   );
+
+  const knowledgeGapReport = useMemo(
+    () =>
+      analyzeKnowledgeGaps({
+        profile: userProfile,
+        facts: knowledgeFacts,
+        sources: brainSources,
+        phoneNumber: userPhoneNumber,
+      }),
+    [brainSources, knowledgeFacts, userPhoneNumber, userProfile]
+  );
+
+  const profilePromptContext = useMemo(
+    () => buildProfilePromptContext(userProfile, knowledgeFacts, knowledgeGapReport),
+    [knowledgeFacts, knowledgeGapReport, userProfile]
+  );
+
+  // Sync user profile & missing-info summary to server for live voice sessions
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      void fetch('/api/profile/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profilePromptContext }),
+      }).catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(id);
+  }, [profilePromptContext]);
+
+  const folderVoiceContext = useMemo(
+    () => searchFoldersForPrompt(brainSources, '', 12000),
+    [brainSources]
+  );
+
+  // Sync attached folder trees & excerpts to server for live voice sessions
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      void fetch('/api/brain/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folderContext: folderVoiceContext }),
+      }).catch(() => {});
+    }, 450);
+    return () => window.clearTimeout(id);
+  }, [folderVoiceContext]);
 
   const executiveReport = useMemo(
     () =>
@@ -1134,7 +1221,64 @@ export default function App() {
               category: m.category,
               pathOrRef: m.pathOrRef,
               readOnly: m.readOnly,
-              content: (m.content || m.summary || '').slice(0, 1200),
+              fileCount: Array.isArray(m.files) ? m.files.length : undefined,
+              content:
+                Array.isArray(m.files) && m.files.length > 0
+                  ? searchFoldersForPrompt([m], query, 3500)
+                  : (m.content || m.summary || '').slice(0, 1500),
+            })),
+          };
+        }
+        case 'save_user_fact': {
+          const title = String(call.args.title || 'Nota rapida').trim();
+          const content = String(call.args.content || '').trim();
+          if (!content) return { error: 'Contenuto nota mancante' };
+          const rawCat = String(call.args.category || 'business').toLowerCase();
+          const category: FactCategory =
+            rawCat === 'personale' ||
+            rawCat === 'clienti' ||
+            rawCat === 'processi' ||
+            rawCat === 'preferenze'
+              ? rawCat
+              : 'business';
+          const fact: KnowledgeFact = {
+            id: `fact-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            category,
+            title,
+            content,
+            createdAt: new Date().toISOString(),
+          };
+          setKnowledgeFacts((prev) => [fact, ...prev]);
+          appendMessage('SYSTEM', `Ho memorizzato "${title}" in Cosa sa J.A.R.V.I.S.`, {
+            toolCall: 'save_user_fact',
+          });
+          return { status: 'saved', fact };
+        }
+        case 'update_user_profile': {
+          const field = String(call.args.field || '').trim() as ProfileFieldKey;
+          const value = String(call.args.value || '').trim();
+          const allowedFields: Set<string> = new Set(Object.keys(DEFAULT_USER_PROFILE));
+          if (!allowedFields.has(field) || !value) {
+            return { error: 'Campo profilo non valido o vuoto' };
+          }
+          setUserProfile((prev) => normalizeUserProfile({ ...prev, [field]: value }));
+          appendMessage('SYSTEM', `Profilo aggiornato (${field}).`, {
+            toolCall: 'update_user_profile',
+          });
+          return { status: 'updated', field, value };
+        }
+        case 'list_missing_info': {
+          setKnowledgeTab('missing');
+          setShowKnowledgeWindow(true);
+          bringToFront('knowledge');
+          return {
+            completenessPercent: knowledgeGapReport.completenessPercent,
+            missingCount: knowledgeGapReport.missingItems.length,
+            topMissing: knowledgeGapReport.missingItems.slice(0, 5).map((m) => ({
+              label: m.label,
+              priority: m.priority,
+              question: m.question,
+              whyItMatters: m.whyItMatters,
             })),
           };
         }
@@ -1151,6 +1295,7 @@ export default function App() {
       currentProject,
       executiveReport,
       kasaDevices,
+      knowledgeGapReport,
       launchPhoneCall,
       printers,
       projects,
@@ -1161,15 +1306,54 @@ export default function App() {
     ]
   );
 
-  // Live voice hook
+  const appendStreamingTranscript = useCallback((sender: 'USER' | 'ADA', chunk: string) => {
+    if (!chunk) return;
+    if (liveTurnSenderRef.current !== sender || !liveTurnMsgIdRef.current) {
+      const id = `live-${sender}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      liveTurnSenderRef.current = sender;
+      liveTurnMsgIdRef.current = id;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id,
+          sender,
+          text: appendTranscriptChunk('', chunk),
+          time: formatClockTime(),
+        },
+      ]);
+      return;
+    }
+
+    const activeId = liveTurnMsgIdRef.current;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === activeId ? { ...m, text: appendTranscriptChunk(m.text, chunk) } : m
+      )
+    );
+  }, []);
+
+  const resetLiveTurn = useCallback(() => {
+    liveTurnSenderRef.current = null;
+    liveTurnMsgIdRef.current = null;
+  }, []);
+
+  const sendCommandRef = useRef<((text: string, options?: { speakReply?: boolean }) => Promise<void>) | null>(null);
+
+  // Live voice hook (fixed Gemini Live WS + automatic Italian SpeechRecognition fallback)
   const liveVoice = useLiveVoice({
     enabled: isConnected && !isMuted,
     micDeviceId: selectedMicId,
     voiceName: selectedLiveVoice,
-    onUserTranscript: (text) => appendMessage('USER', text),
-    onAdaTranscript: (text) => appendMessage('ADA', text),
+    onUserTranscript: (text) => appendStreamingTranscript('USER', text),
+    onAdaTranscript: (text) => appendStreamingTranscript('ADA', text),
+    onTurnComplete: resetLiveTurn,
+    onFinalSpeechCommand: (text) => {
+      void sendCommandRef.current?.(text, { speakReply: true });
+    },
+    onDevicesUpdated: refreshMediaDevices,
     onToolCall: (call) => executeToolCall(call),
     onError: (msg) => {
+      setMicBannerError(msg);
       appendMessage('SYSTEM', msg, { error: true });
       setIsMuted(true);
     },
@@ -1279,56 +1463,97 @@ export default function App() {
     };
   }, [isVideoOn, isHandTrackingEnabled, selectedWebcamId, settings.camera_flipped, settings.cursor_sensitivity, appendMessage]);
 
-  // Send text command
-  const handleSendCommand = async () => {
-    const clean = inputValue.trim();
-    if (!clean || isChatBusy || !isConnected) return;
-    setInputValue('');
-    appendMessage('USER', clean);
-    setIsChatBusy(true);
+  // Send command (shared by typed chat & browser SpeechRecognition fallback)
+  const sendCommandText = useCallback(
+    async (rawText: string, options?: { speakReply?: boolean }) => {
+      const clean = rawText.trim();
+      if (!clean || isChatBusy || !isConnected) return;
+      resetLiveTurn();
+      appendMessage('USER', clean);
+      setIsChatBusy(true);
 
-    try {
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: clean,
-          history: messages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
-          context: {
-            project: currentProject,
-            lights: kasaDevices.map((d) => ({ alias: d.alias, ip: d.ip, is_on: d.is_on, brightness: d.brightness })),
-            printers: printers.map((p) => ({ name: p.name, host: p.host, state: p.status.state })),
-            cadName: activeProject.cadSpec?.name || null,
-            authorizedSources: buildBrainContextSummary(brainSources),
-            appointments: appointments.slice(0, 12),
-            businessTasks: businessTasks.slice(0, 15),
-            userPhoneConfigured: Boolean(userPhoneNumber.trim()),
-          },
-        }),
-      });
-      const data = (await res.json()) as {
-        text?: string;
-        toolCalls?: PendingToolExecution[];
-        error?: string;
-      };
-      if (!res.ok || data.error) {
-        throw new Error(data.error || `Server error (${res.status})`);
-      }
-
-      if (data.text) {
-        appendMessage('ADA', data.text);
-        speakText(data.text);
-      }
-      if (Array.isArray(data.toolCalls)) {
-        for (const tc of data.toolCalls) {
-          await executeToolCall(tc);
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: clean,
+            history: messages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
+            context: {
+              project: currentProject,
+              lights: kasaDevices.map((d) => ({ alias: d.alias, ip: d.ip, is_on: d.is_on, brightness: d.brightness })),
+              printers: printers.map((p) => ({ name: p.name, host: p.host, state: p.status.state })),
+              cadName: activeProject.cadSpec?.name || null,
+              authorizedSources: buildBrainContextSummary(brainSources),
+              relevantFolderContext: searchFoldersForPrompt(brainSources, clean, 14000),
+              appointments: appointments.slice(0, 12),
+              businessTasks: businessTasks.slice(0, 15),
+              userPhoneConfigured: Boolean(userPhoneNumber.trim()),
+              profilePromptContext,
+              knowledgeCompleteness: knowledgeGapReport.completenessPercent,
+              missingInfo: knowledgeGapReport.missingItems.slice(0, 5).map((m) => ({
+                label: m.label,
+                priority: m.priority,
+                question: m.question,
+              })),
+            },
+          }),
+        });
+        const data = (await res.json()) as {
+          text?: string;
+          toolCalls?: PendingToolExecution[];
+          error?: string;
+        };
+        if (!res.ok || data.error) {
+          throw new Error(data.error || `Server error (${res.status})`);
         }
+
+        if (data.text) {
+          appendMessage('ADA', data.text);
+          speakText(data.text, Boolean(options?.speakReply));
+        }
+        if (Array.isArray(data.toolCalls)) {
+          for (const tc of data.toolCalls) {
+            await executeToolCall(tc);
+          }
+        }
+      } catch (err) {
+        appendMessage('SYSTEM', (err as Error)?.message || 'Impossibile raggiungere il server di J.A.R.V.I.S.', { error: true });
+      } finally {
+        setIsChatBusy(false);
       }
-    } catch (err) {
-      appendMessage('SYSTEM', (err as Error)?.message || 'Unable to reach J.A.R.V.I.S backend.', { error: true });
-    } finally {
-      setIsChatBusy(false);
-    }
+    },
+    [
+      activeProject.cadSpec?.name,
+      appendMessage,
+      appointments,
+      brainSources,
+      businessTasks,
+      currentProject,
+      executeToolCall,
+      isChatBusy,
+      isConnected,
+      kasaDevices,
+      knowledgeGapReport.completenessPercent,
+      knowledgeGapReport.missingItems,
+      messages,
+      printers,
+      profilePromptContext,
+      resetLiveTurn,
+      speakText,
+      userPhoneNumber,
+    ]
+  );
+
+  useEffect(() => {
+    sendCommandRef.current = sendCommandText;
+  }, [sendCommandText]);
+
+  const handleSendCommand = () => {
+    const clean = inputValue.trim();
+    if (!clean) return;
+    setInputValue('');
+    void sendCommandText(clean);
   };
 
   // Memory save & download
@@ -1352,7 +1577,7 @@ export default function App() {
       {
         id: `reset-${Date.now()}`,
         sender: 'ADA',
-        text: 'Session memory cleared, Sir. Standing by.',
+        text: 'Conversazione azzerata, signore. Dimmi pure da cosa ripartiamo.',
         time: formatClockTime(),
       },
     ]);
@@ -1378,24 +1603,13 @@ export default function App() {
 
   const lastUserMessage = [...messages].reverse().find((m) => m.sender === 'USER')?.text || '';
   const lastAdaMessage = [...messages].reverse().find((m) => m.sender === 'ADA')?.text || '';
-  const unreadChatCount = showChatDrawer ? 0 : Math.max(0, messages.length - lastSeenMessageCount);
-
   const toggleChatDrawer = useCallback(() => {
-    setShowChatDrawer((prev) => {
-      const next = !prev;
-      if (next) setLastSeenMessageCount(messages.length);
-      return next;
-    });
-  }, [messages.length]);
-
-  useEffect(() => {
-    if (showChatDrawer) {
-      setLastSeenMessageCount(messages.length);
-    }
-  }, [messages.length, showChatDrawer]);
+    setShowChatDrawer((prev) => !prev);
+  }, []);
 
   return (
     <div className="h-screen w-screen bg-white text-slate-900 font-mono overflow-hidden flex flex-col relative selection:bg-sky-100 selection:text-slate-900">
+      <ClickRippleLayer />
       {isLocked && <AuthLock onUnlocked={() => setIsLocked(false)} />}
 
       {/* Hand Gesture Cursor */}
@@ -1416,36 +1630,11 @@ export default function App() {
           <h1 className="text-base sm:text-xl font-bold tracking-[0.16em] sm:tracking-[0.2em] text-slate-900 shrink-0">
             J.A.R.V.I.S
           </h1>
-          <span className="text-[10px] text-slate-500 border border-slate-200 bg-slate-50 px-1.5 py-0.5 rounded shrink-0">
-            V2.0.0
-          </span>
           {isVideoOn && (
             <span className="text-[10px] text-emerald-700 border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0">
               FPS: {fps}
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setShowSourcesWindow((v) => !v);
-              bringToFront('sources');
-            }}
-            className="hidden sm:flex items-center gap-1 text-[10px] text-teal-700 border border-teal-200 bg-teal-50 hover:bg-teal-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
-          >
-            <Network size={10} />
-            <span>{brainSources.filter((s) => s.enabled).length} Fonti</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowAgendaWindow((v) => !v);
-              bringToFront('agenda');
-            }}
-            className="hidden md:flex items-center gap-1 text-[10px] text-emerald-700 border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-2 py-0.5 rounded shrink-0 cursor-pointer font-bold"
-          >
-            <Calendar size={10} />
-            <span>{appointments.filter((a) => a.status === 'scheduled').length} Ag.</span>
-          </button>
           <button
             type="button"
             onClick={() => {
@@ -1471,57 +1660,13 @@ export default function App() {
         </div>
 
         {/* Center Mic Audio Waveform */}
-        <div className="hidden sm:flex flex-1 justify-center mx-2 overflow-hidden">
+        <div className="hidden sm:flex flex-1 justify-end sm:justify-center mx-2 overflow-hidden">
           <TopAudioBar audioData={liveVoice.micBars} />
-        </div>
-
-        {/* Right Clock + Window Controls */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <div className="flex items-center gap-1 text-[11px] text-slate-600 px-1.5">
-            <Clock size={12} className="text-slate-400" />
-            <span>{currentTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setIsMinimizedHud((v) => !v)}
-            aria-label={isMinimizedHud ? 'Restore HUD windows' : 'Minimize HUD windows'}
-            title="Minimize/Restore Panels"
-            className="p-1 hover:bg-slate-100 rounded text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
-          >
-            <Minus size={16} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setPositions(computeInitialPositions(window.innerWidth, window.innerHeight))}
-            aria-label="Reset window layout"
-            title="Reset Layout"
-            className="p-1 hover:bg-slate-100 rounded text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
-          >
-            <RotateCcw size={15} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowMemoryPrompt(true)}
-            aria-label="Save memory or exit session"
-            title="Save Memory & Exit"
-            className="p-1 hover:bg-red-50 rounded text-red-600 transition-colors cursor-pointer"
-          >
-            <X size={16} />
-          </button>
         </div>
       </header>
 
       {/* Main Pure White Workspace with ENORMOUS Full-Bleed 3D Brain */}
       <main className="flex-1 relative z-10 overflow-hidden bg-white">
-        {/* Floating Project Pill */}
-        <button
-          type="button"
-          onClick={() => setShowSettings(true)}
-          className="hidden sm:block fixed top-[60px] left-1/2 -translate-x-1/2 text-slate-800 text-[10px] font-mono tracking-[0.2em] z-[45] bg-white/95 hover:bg-sky-50 px-3.5 py-1 rounded-full border border-slate-200 shadow-xs transition-colors cursor-pointer font-bold"
-        >
-          PROJECT: {currentProject.toUpperCase()}
-        </button>
-
         {/* Full-Viewport Enormous Anatomical 3D Brain Core */}
         <div
           id="visualizer"
@@ -1569,14 +1714,21 @@ export default function App() {
           isBusy={isChatBusy}
           subtitlesEnabled={subtitlesEnabled}
           onToggleSubtitles={() => setSubtitlesEnabled((v) => !v)}
-          userSubtitle={lastUserMessage}
+          userSubtitle={liveVoice.interimTranscript || lastUserMessage}
           adaSubtitle={lastAdaMessage}
           isListening={isConnected && !isMuted}
           isSpeaking={liveVoice.isSpeaking}
           ttsEnabled={ttsEnabled}
           onToggleTts={() => setTtsEnabled((v) => !v)}
           onToggleOpen={toggleChatDrawer}
-          unreadCount={unreadChatCount}
+          missingInfoCount={knowledgeGapReport.missingItems.length}
+          nextMissingQuestion={knowledgeGapReport.nextQuestion}
+          onOpenKnowledge={() => {
+            setKnowledgeTab('missing');
+            setShowKnowledgeWindow(true);
+            bringToFront('knowledge');
+            setShowChatDrawer(false);
+          }}
         />
 
         {/* Draggable Modular Windows */}
@@ -1677,15 +1829,40 @@ export default function App() {
             sources={brainSources}
             selectedSourceId={selectedSourceId}
             position={positions.sources}
-            width={Math.min(390, viewport.w - 20)}
-            height={Math.min(470, viewport.h - 140)}
+            width={Math.min(430, viewport.w - 20)}
+            height={Math.min(540, viewport.h - 140)}
             zIndex={getZIndex('sources')}
             onMouseDown={(e) => startDrag(e, 'sources')}
             onClose={() => setShowSourcesWindow(false)}
             onAddSource={(node) => {
               setBrainSources((prev) => [node, ...prev]);
               setSelectedSourceId(node.id);
+              pulseNodes([node.id]);
               appendMessage('SYSTEM', `Fonte autorizzata aggiunta: "${node.name}" (${node.category}).`);
+            }}
+            onUpsertSource={(node) => {
+              setBrainSources((prev) => {
+                const exists = prev.some(
+                  (s) => s.id === node.id || (s.category === 'folder' && s.name.toLowerCase() === node.name.toLowerCase())
+                );
+                if (exists) {
+                  return prev.map((s) =>
+                    s.id === node.id || (s.category === 'folder' && s.name.toLowerCase() === node.name.toLowerCase())
+                      ? { ...node, id: s.id }
+                      : s
+                  );
+                }
+                return [node, ...prev];
+              });
+              setSelectedSourceId(node.id);
+              pulseNodes([node.id]);
+              const count = node.files?.length ?? 0;
+              appendMessage(
+                'SYSTEM',
+                count > 0
+                  ? `Cartella "${node.name}" letta e collegata (${node.files?.filter((f) => f.status === 'read').length ?? 0}/${count} file di testo acquisiti).`
+                  : `Fonte autorizzata aggiornata: "${node.name}".`
+              );
             }}
             onToggleSource={(id) =>
               setBrainSources((prev) => prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)))
@@ -1774,6 +1951,103 @@ export default function App() {
           />
         )}
 
+        {!isMinimizedHud && showKnowledgeWindow && (
+          <KnowledgeWindow
+            profile={userProfile}
+            facts={knowledgeFacts}
+            gapReport={knowledgeGapReport}
+            phoneNumber={userPhoneNumber}
+            activeTab={knowledgeTab}
+            onChangeTab={setKnowledgeTab}
+            position={positions.knowledge}
+            width={Math.min(410, viewport.w - 20)}
+            height={Math.min(540, viewport.h - 140)}
+            zIndex={getZIndex('knowledge')}
+            onMouseDown={(e) => startDrag(e, 'knowledge')}
+            onClose={() => setShowKnowledgeWindow(false)}
+            onUpdateProfileField={(field, value) =>
+              setUserProfile((prev) => normalizeUserProfile({ ...prev, [field]: value }))
+            }
+            onUpdatePhoneNumber={setUserPhoneNumber}
+            onAddFact={({ category, title, content }) => {
+              const fact: KnowledgeFact = {
+                id: `fact-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                category,
+                title,
+                content,
+                createdAt: new Date().toISOString(),
+              };
+              setKnowledgeFacts((prev) => [fact, ...prev]);
+              appendMessage('SYSTEM', `Nuova nota memorizzata: "${title}".`);
+            }}
+            onDeleteFact={(id) =>
+              setKnowledgeFacts((prev) => prev.filter((f) => f.id !== id))
+            }
+            onOpenSources={() => {
+              setShowSourcesWindow(true);
+              bringToFront('sources');
+            }}
+            onOpenReports={() => {
+              setShowReportsWindow(true);
+              bringToFront('reports');
+              setShowChatDrawer(false);
+            }}
+          />
+        )}
+
+        {/* Floating Live Microphone Feedback Pill (always visible above dock when active or on error) */}
+        {(isConnected && !isMuted) || micBannerError ? (
+          <div
+            data-testid="jarvis-mic-status"
+            className={`fixed left-1/2 -translate-x-1/2 z-[62] max-w-[min(460px,calc(100vw-24px))] px-3.5 py-2 rounded-2xl border shadow-[0_8px_28px_rgba(15,23,42,0.10)] flex items-center gap-2.5 text-xs pointer-events-auto ${
+              micBannerError
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-white border-sky-200 text-slate-800'
+            }`}
+            style={{ bottom: 138 }}
+          >
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                micBannerError
+                  ? 'bg-red-500'
+                  : liveVoice.status === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : liveVoice.status === 'live'
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-sky-500 animate-pulse'
+              }`}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold text-[11px] leading-tight truncate">
+                {micBannerError || liveVoice.statusMessage || 'Microfono attivo'}
+              </div>
+              {!micBannerError && liveVoice.interimTranscript && (
+                <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                  “{liveVoice.interimTranscript}”
+                </div>
+              )}
+            </div>
+            {!micBannerError && (
+              <div className="w-14 h-1.5 rounded-full bg-slate-100 overflow-hidden shrink-0" aria-hidden="true">
+                <div
+                  className="h-full rounded-full bg-sky-500 transition-[width] duration-75"
+                  style={{ width: `${Math.max(8, Math.round(liveVoice.micLevel * 100))}%` }}
+                />
+              </div>
+            )}
+            {micBannerError && (
+              <button
+                type="button"
+                onClick={() => setMicBannerError(null)}
+                aria-label="Chiudi avviso microfono"
+                className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-red-200 hover:bg-red-100 cursor-pointer shrink-0"
+              >
+                OK
+              </button>
+            )}
+          </div>
+        ) : null}
+
         {/* Bottom Tools Dock */}
         <ToolsModule
           isConnected={isConnected}
@@ -1788,6 +2062,8 @@ export default function App() {
           showSourcesWindow={showSourcesWindow}
           showAgendaWindow={showAgendaWindow}
           showReportsWindow={showReportsWindow}
+          showKnowledgeWindow={showKnowledgeWindow}
+          missingCriticalCount={knowledgeGapReport.criticalMissingCount}
           subtitlesEnabled={showChatDrawer}
           isModularMode={isModularMode}
           activeDragElement={activeDragElement}
@@ -1802,7 +2078,10 @@ export default function App() {
               return next;
             });
           }}
-          onToggleMute={() => setIsMuted((v) => !v)}
+          onToggleMute={() => {
+            setMicBannerError(null);
+            setIsMuted((v) => !v);
+          }}
           onToggleVideo={() => setIsVideoOn((v) => !v)}
           onToggleSettings={() => setShowSettings((v) => !v)}
           onToggleHand={() => {
@@ -1850,6 +2129,16 @@ export default function App() {
             setShowSourcesWindow((v) => {
               const next = !v;
               if (next) bringToFront('sources');
+              return next;
+            });
+          }}
+          onToggleKnowledge={() => {
+            setShowKnowledgeWindow((v) => {
+              const next = !v;
+              if (next) {
+                setKnowledgeTab('missing');
+                bringToFront('knowledge');
+              }
               return next;
             });
           }}

@@ -10,6 +10,18 @@ export type BrainSourceCategory = 'project' | 'folder' | 'app' | 'file';
 
 export const MAX_BRAIN_NODES = 100;
 
+export interface FolderFileEntry {
+  path: string;
+  name: string;
+  size: number;
+  lastModified?: string;
+  readable: boolean;
+  status: 'read' | 'binary' | 'too_large' | 'blocked';
+  content?: string;
+  truncated?: boolean;
+  reason?: string;
+}
+
 export interface BrainSourceNode {
   id: string;
   name: string;
@@ -17,6 +29,8 @@ export interface BrainSourceNode {
   pathOrRef: string;
   summary?: string;
   content?: string;
+  files?: FolderFileEntry[];
+  lastSyncedAt?: string;
   enabled: boolean;
   readOnly: boolean;
   isStarter?: boolean;
@@ -148,7 +162,10 @@ export function searchAuthorizedSources(sources: BrainSourceNode[], query: strin
 
   const terms = q.split(/\s+/).filter(Boolean);
   return eligible.filter((s) => {
-    const haystack = `${s.name} ${s.category} ${s.pathOrRef} ${s.summary || ''} ${s.content || ''}`.toLowerCase();
+    const fileHaystack = Array.isArray(s.files)
+      ? s.files.map((f) => `${f.path} ${f.content || ''}`).join(' ')
+      : '';
+    const haystack = `${s.name} ${s.category} ${s.pathOrRef} ${s.summary || ''} ${s.content || ''} ${fileHaystack}`.toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }
@@ -159,6 +176,8 @@ export function buildBrainContextSummary(sources: BrainSourceNode[], maxCharsPer
   category: BrainSourceCategory;
   pathOrRef: string;
   readOnly: boolean;
+  fileCount?: number;
+  readableFileCount?: number;
   excerpt?: string;
 }> {
   const eligible = sources
@@ -169,6 +188,7 @@ export function buildBrainContextSummary(sources: BrainSourceNode[], maxCharsPer
     eligible.length > 50 ? Math.min(maxCharsPerFile, 140) : eligible.length > 25 ? Math.min(maxCharsPerFile, 240) : maxCharsPerFile;
 
   return eligible.map((s) => {
+    const files = Array.isArray(s.files) ? s.files : [];
     const rawText = s.content || s.summary || '';
     const excerpt = rawText.length > adaptiveLimit ? `${rawText.slice(0, adaptiveLimit)}…` : rawText;
     return {
@@ -177,6 +197,12 @@ export function buildBrainContextSummary(sources: BrainSourceNode[], maxCharsPer
       category: s.category,
       pathOrRef: s.pathOrRef,
       readOnly: s.readOnly,
+      ...(files.length > 0
+        ? {
+            fileCount: files.length,
+            readableFileCount: files.filter((f) => f.status === 'read').length,
+          }
+        : {}),
       excerpt: excerpt || undefined,
     };
   });

@@ -2,12 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { AppWindow, FileText, Folder, FolderKanban, Lock } from 'lucide-react';
 import {
   MAX_BRAIN_NODES,
   type BrainSourceCategory,
   type BrainSourceNode,
 } from '../features/jarvis_abilities/secondbrain';
 import { buildAnatomicalBrain } from '../utils/brainGeometry';
+import {
+  CATEGORY_LABELS,
+  createNodeIconTexture,
+  resolveNodeIconKind,
+} from '../utils/nodeIconSprites';
 
 interface NeuralBrain3DProps {
   sources: BrainSourceNode[];
@@ -22,10 +28,10 @@ interface NeuralBrain3DProps {
 }
 
 const CATEGORY_HEX: Record<BrainSourceCategory, { hex: number; css: string; label: string }> = {
-  project: { hex: 0x0284c7, css: '#0284c7', label: 'PROGETTO' },
-  folder: { hex: 0x0d9488, css: '#0d9488', label: 'CARTELLA' },
-  app: { hex: 0x2563eb, css: '#2563eb', label: 'APP' },
-  file: { hex: 0x059669, css: '#059669', label: 'FILE' },
+  project: { hex: 0x0284c7, css: '#0284c7', label: CATEGORY_LABELS.project },
+  folder: { hex: 0x0d9488, css: '#0d9488', label: CATEGORY_LABELS.folder },
+  app: { hex: 0x2563eb, css: '#2563eb', label: CATEGORY_LABELS.app },
+  file: { hex: 0x059669, css: '#059669', label: CATEGORY_LABELS.file },
 };
 
 const RING_CAPACITIES: readonly [number, number, number] = [12, 32, 56];
@@ -39,7 +45,7 @@ interface OrbitalSlot {
 function createOrbitalSlots(): OrbitalSlot[] {
   const slots: OrbitalSlot[] = [];
   // Keep outer orbital constellation gracefully framing the giant sculpted brain
-  const radii = [2.95, 3.65, 4.32];
+  const radii = [3.08, 3.74, 4.36];
   const tilts = [0.22, -0.32, 0.14];
   const ySpreads = [0.75, 0.92, 1.05];
 
@@ -120,10 +126,18 @@ export default function NeuralBrain3D({
   }, [sources, activeNodeIds, audioData, isListening, isSpeaking, isThinking, intensity, onSelectNode]);
 
   const rebuildNodesRef = useRef<(() => void) | null>(null);
+  const updateLabelsRef = useRef<(() => void) | null>(null);
+  const knownNodeIdsRef = useRef<Set<string> | null>(null);
+  const triggerNodeClickRef = useRef<((id: string) => void) | null>(null);
 
   useEffect(() => {
     rebuildNodesRef.current?.();
   }, [sources, activeNodeIds]);
+
+  useEffect(() => {
+    const id = requestAnimationFrame(() => updateLabelsRef.current?.());
+    return () => cancelAnimationFrame(id);
+  }, [projectedLabels]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -265,24 +279,59 @@ export default function NeuralBrain3D({
         active: boolean;
       }
 
-      const pickableMeshes: Array<{ mesh: THREE.Mesh; node: BrainSourceNode }> = [];
+      interface SpawnAnim {
+        sprite: THREE.Sprite;
+        baseSize: number;
+        ringInner: THREE.Mesh;
+        ringOuter: THREE.Mesh;
+        sparks: THREE.Mesh[];
+        curve: THREE.CatmullRomCurve3;
+        startedAt: number;
+        duration: number;
+        done: boolean;
+      }
+
+      interface ClickPop {
+        sprite: THREE.Sprite;
+        baseSize: number;
+        startedAt: number;
+        duration: number;
+      }
+
+      const pickableSprites: Array<{ sprite: THREE.Sprite; node: BrainSourceNode; baseSize: number }> = [];
       let labeledNodes: LabeledNodeRef[] = [];
       let externalAxons: ExternalAxonRecord[] = [];
       let externalPulseMesh: THREE.InstancedMesh | null = null;
+      let spawnAnims: SpawnAnim[] = [];
+      let clickPops: ClickPop[] = [];
+      let spawnBoostUntil = 0;
       const nodeGeometries: THREE.BufferGeometry[] = [];
       const nodeMaterials: THREE.Material[] = [];
+      const iconTextureCache = new Map<string, THREE.CanvasTexture>();
 
-      const sphereNodeGeo = new THREE.SphereGeometry(0.11, 16, 12);
-      const boxNodeGeo = new THREE.BoxGeometry(0.165, 0.165, 0.165);
-      const octNodeGeo = new THREE.OctahedronGeometry(0.13, 0);
-      const ringGeo = new THREE.TorusGeometry(0.16, 0.016, 8, 24);
+      const shockRingGeo = new THREE.RingGeometry(0.285, 0.305, 48);
+      const spawnSparkGeo = new THREE.SphereGeometry(0.032, 8, 8);
+
+      const getIconTexture = (node: BrainSourceNode, active: boolean) => {
+        const kind = resolveNodeIconKind(node);
+        const key = `${kind}:${node.enabled ? 1 : 0}:${active ? 1 : 0}`;
+        let tex = iconTextureCache.get(key);
+        if (!tex) {
+          tex = createNodeIconTexture(kind, node.enabled, active);
+          iconTextureCache.set(key, tex);
+        }
+        return tex;
+      };
+
       const extPulseGeo = new THREE.SphereGeometry(0.032, 8, 8);
       const extPulseMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
 
       const clearNodes = () => {
-        pickableMeshes.length = 0;
+        pickableSprites.length = 0;
         labeledNodes = [];
         externalAxons = [];
+        spawnAnims = [];
+        clickPops = [];
         if (externalPulseMesh) {
           nodesGroup.remove(externalPulseMesh);
           externalPulseMesh.dispose();
@@ -295,10 +344,35 @@ export default function NeuralBrain3D({
         nodesGroup.clear();
       };
 
+      triggerNodeClickRef.current = (nodeId: string) => {
+        const found = pickableSprites.find((p) => p.node.id === nodeId);
+        if (!found) return;
+        clickPops.push({
+          sprite: found.sprite,
+          baseSize: found.baseSize,
+          startedAt: performance.now(),
+          duration: 360,
+        });
+      };
+
       const rebuildNodes = () => {
         clearNodes();
         const { sources: list, activeNodeIds: activeIds } = propsRef.current;
         const visible = list.slice(0, MAX_BRAIN_NODES);
+
+        const prevKnown = knownNodeIdsRef.current;
+        const newlyAdded = new Set<string>();
+        if (prevKnown !== null) {
+          for (const item of visible) {
+            if (!prevKnown.has(item.id)) newlyAdded.add(item.id);
+          }
+        }
+        knownNodeIdsRef.current = new Set(visible.map((s) => s.id));
+        const nowMs = performance.now();
+        if (newlyAdded.size > 0) {
+          spawnBoostUntil = nowMs + 1200;
+        }
+
         const slotIndices: number[] = [];
 
         if (visible.length <= 12) {
@@ -319,47 +393,28 @@ export default function NeuralBrain3D({
           const slot = ORBITAL_SLOTS[slotIndices[idx]];
           const meta = CATEGORY_HEX[node.category];
           const isActive = activeIds.includes(node.id);
+          const isNew = newlyAdded.has(node.id);
           const colorHex = !node.enabled ? 0x94a3b8 : node.readOnly ? 0xd97706 : meta.hex;
 
-          const nodeMat = new THREE.MeshPhysicalMaterial({
-            color: node.enabled ? meta.hex : 0xcbd5e1,
-            emissive: isActive ? colorHex : 0x000000,
-            emissiveIntensity: isActive ? 0.5 : 0,
-            roughness: 0.25,
-            metalness: 0.15,
-            clearcoat: 0.65,
+          const iconTex = getIconTexture(node, isActive || isNew);
+          const spriteMat = new THREE.SpriteMaterial({
+            map: iconTex,
+            transparent: true,
+            depthTest: true,
+            depthWrite: false,
+            toneMapped: false,
           });
-          nodeMaterials.push(nodeMat);
+          nodeMaterials.push(spriteMat);
 
-          const baseGeo =
-            node.category === 'project'
-              ? boxNodeGeo
-              : node.category === 'app'
-                ? octNodeGeo
-                : sphereNodeGeo;
+          const sprite = new THREE.Sprite(spriteMat);
+          const spriteSize = slot.ring === 0 ? (isActive ? 0.62 : 0.52) : slot.ring === 1 ? 0.38 : 0.27;
+          sprite.scale.set(isNew ? 0.04 : spriteSize, isNew ? 0.04 : spriteSize, 1);
+          sprite.position.copy(slot.basePos);
+          sprite.renderOrder = isActive || isNew ? 15 : 12;
+          nodesGroup.add(sprite);
+          pickableSprites.push({ sprite, node, baseSize: spriteSize });
 
-          const mesh = new THREE.Mesh(baseGeo, nodeMat);
-          const scale = slot.ring === 0 ? (isActive ? 1.25 : 1.0) : slot.ring === 1 ? 0.72 : 0.52;
-          mesh.scale.setScalar(scale);
-          mesh.position.copy(slot.basePos);
-          nodesGroup.add(mesh);
-          pickableMeshes.push({ mesh, node });
-
-          if (node.readOnly || isActive) {
-            const collarMat = new THREE.MeshBasicMaterial({
-              color: node.readOnly ? 0xd97706 : 0x0284c7,
-              transparent: true,
-              opacity: 0.85,
-            });
-            nodeMaterials.push(collarMat);
-            const collar = new THREE.Mesh(ringGeo, collarMat);
-            collar.position.copy(slot.basePos);
-            collar.lookAt(camera.position);
-            collar.scale.setScalar(scale);
-            nodesGroup.add(collar);
-          }
-
-          // Smooth curved axon connecting brain core -> orbiting node
+          // Smooth curved axon connecting brain core -> orbiting icon
           const mid = slot.basePos.clone().multiplyScalar(0.54);
           mid.y += (idx % 2 === 0 ? 1 : -1) * 0.34;
           const curve = new THREE.CatmullRomCurve3([origin.clone(), mid, slot.basePos.clone()]);
@@ -369,27 +424,82 @@ export default function NeuralBrain3D({
           const axonMat = new THREE.LineBasicMaterial({
             color: colorHex,
             transparent: true,
-            opacity: !node.enabled ? 0.16 : isActive ? 0.9 : slot.ring === 0 ? 0.55 : 0.24,
+            opacity: !node.enabled ? 0.16 : isActive || isNew ? 0.92 : slot.ring === 0 ? 0.55 : 0.24,
           });
           nodeMaterials.push(axonMat);
           nodesGroup.add(new THREE.Line(axonGeo, axonMat));
 
-          if (node.enabled && (slot.ring === 0 || isActive || idx % 2 === 0)) {
+          // Spawn celebration: elastic pop-in, dual shockwave rings, axon burst
+          if (isNew) {
+            const innerMat = new THREE.MeshBasicMaterial({
+              color: colorHex,
+              transparent: true,
+              opacity: 0.92,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            });
+            const outerMat = new THREE.MeshBasicMaterial({
+              color: 0x38bdf8,
+              transparent: true,
+              opacity: 0.65,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            });
+            nodeMaterials.push(innerMat, outerMat);
+
+            const ringInner = new THREE.Mesh(shockRingGeo, innerMat);
+            const ringOuter = new THREE.Mesh(shockRingGeo, outerMat);
+            ringInner.position.copy(slot.basePos);
+            ringOuter.position.copy(slot.basePos);
+            ringInner.renderOrder = 16;
+            ringOuter.renderOrder = 15;
+            nodesGroup.add(ringInner, ringOuter);
+
+            const sparks: THREE.Mesh[] = [];
+            for (let s = 0; s < 5; s += 1) {
+              const sMat = new THREE.MeshBasicMaterial({
+                color: s % 2 === 0 ? colorHex : 0x38bdf8,
+                transparent: true,
+                opacity: 1,
+                depthWrite: false,
+              });
+              nodeMaterials.push(sMat);
+              const spark = new THREE.Mesh(spawnSparkGeo, sMat);
+              spark.position.copy(origin);
+              spark.renderOrder = 17;
+              nodesGroup.add(spark);
+              sparks.push(spark);
+            }
+
+            spawnAnims.push({
+              sprite,
+              baseSize: spriteSize,
+              ringInner,
+              ringOuter,
+              sparks,
+              curve,
+              startedAt: nowMs,
+              duration: 980,
+              done: false,
+            });
+          }
+
+          if (node.enabled && (slot.ring === 0 || isActive || isNew || idx % 2 === 0)) {
             externalAxons.push({
               curve,
               colorHex,
-              active: isActive,
-              speed: isActive ? 0.85 : 0.30 + (idx % 5) * 0.04,
+              active: isActive || isNew,
+              speed: isActive || isNew ? 0.92 : 0.30 + (idx % 5) * 0.04,
               phase: (idx * 0.29) % 1,
             });
           }
 
-          if (slot.ring === 0 || isActive) {
+          if (slot.ring === 0 || isActive || isNew) {
             labeledNodes.push({
               node,
-              pos: slot.basePos.clone().add(new THREE.Vector3(0, 0.22, 0)),
+              pos: slot.basePos.clone().add(new THREE.Vector3(0, spriteSize * 0.60, 0)),
               borderColor: node.readOnly ? '#d97706' : meta.css,
-              active: isActive,
+              active: isActive || isNew,
             });
           }
         });
@@ -449,13 +559,15 @@ export default function NeuralBrain3D({
             el.style.pointerEvents = 'none';
             continue;
           }
-          const sx = (_proj.x * 0.5 + 0.5) * w;
+          const rawSx = (_proj.x * 0.5 + 0.5) * w;
+          const sx = Math.max(82, Math.min(w - 110, rawSx));
           const sy = (-_proj.y * 0.5 + 0.5) * h;
           el.style.transform = `translate(-50%, -100%) translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px)`;
           el.style.opacity = ln.node.enabled ? '1' : '0.5';
           el.style.pointerEvents = 'auto';
         }
       };
+      updateLabelsRef.current = updateHtmlLabelPositions;
 
       const onPointerMove = (e: PointerEvent) => {
         const rect = renderer.domElement.getBoundingClientRect();
@@ -466,11 +578,11 @@ export default function NeuralBrain3D({
         lastRaycastMs = now;
         raycaster.setFromCamera(pointer, camera);
         const hits = raycaster.intersectObjects(
-          pickableMeshes.map((p) => p.mesh),
+          pickableSprites.map((p) => p.sprite),
           false
         );
         if (hits.length > 0) {
-          const hit = pickableMeshes.find((p) => p.mesh === hits[0].object);
+          const hit = pickableSprites.find((p) => p.sprite === hits[0].object);
           setHoveredNode(hit ? hit.node : null);
           renderer.domElement.style.cursor = 'pointer';
         } else {
@@ -485,12 +597,15 @@ export default function NeuralBrain3D({
         const py = -((e.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(new THREE.Vector2(px, py), camera);
         const hits = raycaster.intersectObjects(
-          pickableMeshes.map((p) => p.mesh),
+          pickableSprites.map((p) => p.sprite),
           false
         );
         if (hits.length > 0) {
-          const hit = pickableMeshes.find((p) => p.mesh === hits[0].object);
-          if (hit) propsRef.current.onSelectNode(hit.node);
+          const hit = pickableSprites.find((p) => p.sprite === hits[0].object);
+          if (hit) {
+            triggerNodeClickRef.current?.(hit.node.id);
+            propsRef.current.onSelectNode(hit.node);
+          }
         }
       };
 
@@ -546,25 +661,28 @@ export default function NeuralBrain3D({
           )
         );
 
+        const nowMs = performance.now();
+        const spawnBoost = nowMs < spawnBoostUntil ? (spawnBoostUntil - nowMs) / 1200 : 0;
+
         brain.root.position.y = Math.sin(elapsed * 0.85) * 0.05;
-        const breath = 1.22 * (1 + Math.sin(elapsed * 1.7) * 0.011 + energy * 0.02);
+        const breath = 1.22 * (1 + Math.sin(elapsed * 1.7) * 0.011 + energy * 0.02 + spawnBoost * 0.032);
         brain.root.scale.setScalar(breath);
 
         // Animate crisp electric synaptic sparks gliding along real anatomical curves
-        const speedBoost = state.isThinking ? 2.1 : state.isSpeaking ? 1.65 : 1.0;
+        const speedBoost = (state.isThinking ? 2.1 : state.isSpeaking ? 1.65 : 1.0) + spawnBoost * 1.15;
         let pulseIdx = 0;
         for (let i = 0; i < brain.tracts.length; i += 1) {
           const tract = brain.tracts[i];
           for (let k = 0; k < pulsesPerTract; k += 1) {
             const u = (elapsed * tract.speed * speedBoost + tract.phaseOffset + k / pulsesPerTract) % 1;
             tract.curve.getPointAt(u, _pos);
-            const s = 0.65 + Math.sin(u * Math.PI) * (0.75 + energy * 0.55);
+            const s = 0.65 + Math.sin(u * Math.PI) * (0.75 + energy * 0.55 + spawnBoost * 0.4);
             _scale.setScalar(s);
             _mat4.compose(_pos, _quat, _scale);
             internalPulses.setMatrixAt(pulseIdx, _mat4);
 
-            if (state.isThinking && (i + k) % 3 === 0) {
-              _color.setHex(0xea580c);
+            if ((state.isThinking || spawnBoost > 0.2) && (i + k) % 3 === 0) {
+              _color.setHex(spawnBoost > 0.2 ? 0x0ea5e9 : 0xea580c);
             } else if (tract.kind === 'callosal') {
               _color.setHex(0x0284c7);
             } else if (tract.kind === 'cerebellar') {
@@ -590,6 +708,60 @@ export default function NeuralBrain3D({
             externalPulseMesh.setMatrixAt(i, _mat4);
           }
           externalPulseMesh.instanceMatrix.needsUpdate = true;
+        }
+
+        // Update 3D spawn animations for newly added folders/nodes
+        for (let i = spawnAnims.length - 1; i >= 0; i -= 1) {
+          const anim = spawnAnims[i];
+          const t = Math.min(1, (nowMs - anim.startedAt) / anim.duration);
+          // Elastic ease-out overshoot for the new folder icon
+          const pop =
+            t < 0.45
+              ? (t / 0.45) * 1.22
+              : t < 0.72
+                ? 1.22 - ((t - 0.45) / 0.27) * 0.27
+                : 0.95 + ((t - 0.72) / 0.28) * 0.05;
+          anim.sprite.scale.set(anim.baseSize * pop, anim.baseSize * pop, 1);
+
+          // Dual crisp shockwave rings radiating outward
+          const innerScale = 0.6 + t * 2.15;
+          anim.ringInner.scale.setScalar(innerScale);
+          anim.ringInner.lookAt(camera.position);
+          (anim.ringInner.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - t) * 0.78);
+
+          const outerT = Math.max(0, Math.min(1, (t - 0.14) / 0.86));
+          anim.ringOuter.scale.setScalar(0.65 + outerT * 2.9);
+          anim.ringOuter.lookAt(camera.position);
+          (anim.ringOuter.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - outerT) * 0.52);
+
+          // Energy burst flying along the curved axon from brain core -> new icon
+          for (let s = 0; s < anim.sparks.length; s += 1) {
+            const spark = anim.sparks[s];
+            const st = Math.max(0, Math.min(1, t * 1.45 - s * 0.11));
+            anim.curve.getPointAt(st, _pos);
+            spark.position.copy(_pos);
+            spark.scale.setScalar(st > 0 && st < 1 ? 1.15 - st * 0.45 : 0.001);
+            (spark.material as THREE.MeshBasicMaterial).opacity = st > 0 && st < 1 ? 1 - st * 0.4 : 0;
+          }
+
+          if (t >= 1 && !anim.done) {
+            anim.done = true;
+            anim.sprite.scale.set(anim.baseSize, anim.baseSize, 1);
+            nodesGroup.remove(anim.ringInner, anim.ringOuter, ...anim.sparks);
+            spawnAnims.splice(i, 1);
+          }
+        }
+
+        // Update quick tactile click-pop on clicked 3D icon sprites
+        for (let i = clickPops.length - 1; i >= 0; i -= 1) {
+          const cp = clickPops[i];
+          const t = Math.min(1, (nowMs - cp.startedAt) / cp.duration);
+          const factor = 1 + Math.sin(t * Math.PI) * 0.28;
+          cp.sprite.scale.set(cp.baseSize * factor, cp.baseSize * factor, 1);
+          if (t >= 1) {
+            cp.sprite.scale.set(cp.baseSize, cp.baseSize, 1);
+            clickPops.splice(i, 1);
+          }
         }
 
         controls.update();
@@ -621,10 +793,10 @@ export default function NeuralBrain3D({
         renderer.domElement.removeEventListener('click', onPointerClick);
         controls.dispose();
         clearNodes();
-        sphereNodeGeo.dispose();
-        boxNodeGeo.dispose();
-        octNodeGeo.dispose();
-        ringGeo.dispose();
+        iconTextureCache.forEach((tex) => tex.dispose());
+        iconTextureCache.clear();
+        shockRingGeo.dispose();
+        spawnSparkGeo.dispose();
         extPulseGeo.dispose();
         extPulseMat.dispose();
         standbyGeo.dispose();
@@ -636,14 +808,14 @@ export default function NeuralBrain3D({
         pmrem.dispose();
         renderer.dispose();
         rebuildNodesRef.current = null;
+        updateLabelsRef.current = null;
+        triggerNodeClickRef.current = null;
       };
     } catch {
       setWebglError('WebGL non disponibile in questo contesto browser.');
       return;
     }
   }, []);
-
-  const activeCount = sources.filter((s) => s.enabled).length;
 
   return (
     <div className="relative w-full h-full bg-white select-none overflow-hidden">
@@ -666,7 +838,10 @@ export default function NeuralBrain3D({
             }}
             onClick={() => {
               const found = sources.find((s) => s.id === lbl.id);
-              if (found) onSelectNode(found);
+              if (found) {
+                triggerNodeClickRef.current?.(found.id);
+                onSelectNode(found);
+              }
             }}
             style={{
               position: 'absolute',
@@ -688,11 +863,8 @@ export default function NeuralBrain3D({
         </div>
       )}
 
-      {/* Subtle corner status bar on pure white — NO backdrop-blur over WebGL */}
-      <div className="pointer-events-none fixed top-[60px] left-4 right-4 z-[22] flex items-center justify-between text-[10px] tracking-[0.14em] text-slate-600">
-        <div className="bg-white/95 border border-slate-200 px-2.5 py-1 rounded-full shadow-xs font-bold text-slate-800">
-          RETE 3D • {activeCount}/{MAX_BRAIN_NODES} NODI
-        </div>
+      {/* Subtle corner action bar on pure white — NO backdrop-blur over WebGL */}
+      <div className="pointer-events-none fixed top-[60px] left-4 right-4 z-[22] flex items-center justify-end text-[10px] tracking-[0.14em] text-slate-600">
         <button
           type="button"
           onClick={onOpenSources}
@@ -713,22 +885,22 @@ export default function NeuralBrain3D({
         </div>
       )}
 
-      {/* Quiet color legend tucked cleanly under top-left badge on desktop so it never touches ChatModule */}
-      <div className="pointer-events-none fixed top-[94px] left-4 z-[18] hidden xl:flex items-center gap-2.5 text-[9px] text-slate-500 bg-white/95 border border-slate-200 px-2.5 py-1 rounded-full shadow-xs">
+      {/* Quiet icon legend matching orbiting 3D sprites */}
+      <div className="pointer-events-none fixed top-[60px] left-4 z-[18] hidden xl:flex items-center gap-2.5 text-[9px] text-slate-600 bg-white/95 border border-slate-200 px-2.5 py-1 rounded-full shadow-xs">
         <span className="inline-flex items-center gap-1">
-          <span className="w-2 h-2 rounded-xs bg-sky-600" /> Progetti
+          <FolderKanban size={11} className="text-sky-600" /> Progetti
         </span>
         <span className="inline-flex items-center gap-1">
-          <span className="w-2 h-2 rounded-full bg-teal-600" /> Cartelle
+          <Folder size={11} className="text-teal-600" /> Cartelle
         </span>
         <span className="inline-flex items-center gap-1">
-          <span className="w-2 h-2 rotate-45 bg-blue-600" /> App
+          <AppWindow size={11} className="text-blue-600" /> App
         </span>
         <span className="inline-flex items-center gap-1">
-          <span className="w-2 h-2 rounded-full bg-emerald-600" /> File
+          <FileText size={11} className="text-emerald-600" /> File
         </span>
         <span className="inline-flex items-center gap-1 text-amber-700">
-          <span className="w-2 h-2 rounded-full border border-amber-600" /> _raw
+          <Lock size={10} className="text-amber-600" /> _raw
         </span>
         <span className="text-slate-400">• Trascina 3D</span>
       </div>

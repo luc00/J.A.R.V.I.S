@@ -1,9 +1,9 @@
 import { useEffect, useRef } from 'react';
 import {
-  ChevronLeft,
   ChevronRight,
   MessageSquareText,
   Send,
+  Sparkles,
   Subtitles,
   Volume2,
   VolumeX,
@@ -26,7 +26,9 @@ interface AssistantDrawerProps {
   ttsEnabled: boolean;
   onToggleTts: () => void;
   onToggleOpen: () => void;
-  unreadCount: number;
+  missingInfoCount?: number;
+  nextMissingQuestion?: string | null;
+  onOpenKnowledge?: () => void;
 }
 
 export default function AssistantDrawer({
@@ -45,7 +47,9 @@ export default function AssistantDrawer({
   ttsEnabled,
   onToggleTts,
   onToggleOpen,
-  unreadCount,
+  missingInfoCount = 0,
+  nextMissingQuestion = null,
+  onOpenKnowledge,
 }: AssistantDrawerProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -75,39 +79,6 @@ export default function AssistantDrawer({
 
   return (
     <>
-      {/* Edge pull-tab when drawer is closed */}
-      {!open && (
-        <button
-          id="assistant-drawer-tab"
-          type="button"
-          onClick={onToggleOpen}
-          aria-label="Apri barra laterale chat e sottotitoli"
-          aria-expanded={false}
-          className="fixed right-0 top-1/2 -translate-y-1/2 z-[65] flex flex-col items-center gap-2 py-3.5 px-2.5 bg-white hover:bg-slate-50 border border-r-0 border-slate-200 rounded-l-xl shadow-[0_8px_28px_rgba(15,23,42,0.09)] text-slate-700 hover:text-slate-900 transition-colors cursor-pointer"
-        >
-          <ChevronLeft size={14} className="text-slate-400" />
-          <div className="relative">
-            <MessageSquareText size={16} className="text-sky-600" />
-            {(unreadCount > 0 || isLiveActive) && (
-              <span
-                className={`absolute -top-1 -right-1 w-2 h-2 rounded-full ${
-                  isLiveActive ? 'bg-emerald-500 animate-pulse' : 'bg-sky-600'
-                }`}
-              />
-            )}
-          </div>
-          <span
-            className="text-[10px] font-semibold tracking-[0.16em] uppercase text-slate-600"
-            style={{ writingMode: 'vertical-rl' }}
-          >
-            Chat
-          </span>
-          {unreadCount > 0 && (
-            <span className="text-[10px] font-bold text-sky-700 tabular-nums">{unreadCount}</span>
-          )}
-        </button>
-      )}
-
       {/* Collapsible right-side drawer */}
       <aside
         id="assistant-drawer"
@@ -175,6 +146,30 @@ export default function AssistantDrawer({
             </button>
           </div>
         </div>
+
+        {/* Subtle automatic missing-info strip */}
+        {missingInfoCount > 0 && onOpenKnowledge && (
+          <div className="px-4 py-2 border-b border-amber-100 bg-amber-50/70 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-start gap-1.5 min-w-0">
+              <Sparkles size={13} className="text-amber-600 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold text-amber-900">
+                  Mi mancano {missingInfoCount} info su di te
+                </div>
+                {nextMissingQuestion && (
+                  <p className="text-[10px] text-amber-800/85 truncate">{nextMissingQuestion}</p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenKnowledge}
+              className="px-2 py-1 rounded-lg bg-white border border-amber-200 hover:bg-amber-100 text-[10px] font-semibold text-amber-900 shrink-0 cursor-pointer transition-colors"
+            >
+              Completa
+            </button>
+          </div>
+        )}
 
         {/* Live Subtitles Strip inside drawer */}
         {subtitlesEnabled && (userSubtitle || adaSubtitle) && (

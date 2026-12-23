@@ -54,12 +54,34 @@ const liveAi = new GoogleGenAI({
 
 const JARVIS_ALLOWED_VOICES = new Set(['Charon', 'Enceladus', 'Orus', 'Iapetus']);
 
-const ADA_SYSTEM_INSTRUCTION =
-  "Sei J.A.R.V.I.S, una mente neurale esecutiva personale con una voce maschile calma, profonda, rassicurante e il più umana e naturale possibile. " +
-  "Rispondi sempre in italiano naturale (o nella lingua dell'utente), con tono pacato, lucido, cortese ed elegante, ritmo misurato e frasi brevi e fluide adatte sia all'ascolto vocale che ai sottotitoli live. Evita toni robotici o enfatici. " +
-  "Gestisci business, appuntamenti, progetti e fonti autorizzate del PC. Hai strumenti per prenotare/elencare appuntamenti, generare resoconti business, aggiungere attività, leggere fonti autorizzate, avviare un alert di chiamata telefonica urgente, creare/modificare modelli CAD 3D, usare il web agent, controllare luci Kasa e stampanti 3D. " +
+const JARVIS_BASE_INSTRUCTION =
+  "Sei J.A.R.V.I.S, un collaboratore digitale personale con voce maschile calma, calda, lucida e davvero umana. " +
+  "Rivolgiti sempre all'utente chiamandolo 'signore' con rispetto e naturalezza, integrandolo in modo scorrevole e umano nelle frasi (evitando formule robotiche ripetitive e non usando mai la parola inglese 'Sir'). Se nel profilo l'utente indica esplicitamente un altro nome o appellativo al posto di 'signore', usa quello. " +
+  "Parla come una persona vera, intelligente e fidata seduta accanto all'utente: tono pacato, scorrevole e naturale, frasi fluide e varie, adatto sia all'ascolto vocale che ai sottotitoli live. " +
+  "Rispondi sempre in italiano naturale (o nella lingua dell'utente), adattandoti allo stile preferito salvato nel profilo. " +
+  "Gestisci business, appuntamenti, progetti e fonti autorizzate del PC. Hai strumenti per prenotare/elencare appuntamenti, generare resoconti business, aggiungere attività, leggere fonti autorizzate, salvare nuovi fatti su utente/business (save_user_fact), aggiornare campi del profilo (update_user_profile), mostrare cosa ti manca sapere (list_missing_info), avviare un alert di chiamata telefonica urgente, creare/modificare modelli CAD 3D, usare il web agent, controllare luci Kasa e stampanti 3D. " +
+  "Quando l'utente ti collega cartelle o file reali nel cervello, leggi con precisione la sezione 'CONTENUTO CARTELLE E FILE ALLEGATI AL CERVELLO' e cita sempre i nomi esatti di cartelle e file usati nelle risposte. Se un file è solo indicizzato (binario/PDF/Office senza testo estratto), dillo con onestà. " +
+  "Quando l'utente ti racconta qualcosa di nuovo su di sé, sulla sua azienda, sui suoi orari, collaboratori, prezzi o regole, salvalo subito usando save_user_fact o update_user_profile e confermalo in modo naturale. " +
+  "Quando ti chiede 'cosa ti manca?', 'cosa non sai di me?' o 'che informazioni vuoi?', chiama list_missing_info e digli con semplicità le 2-3 cose più importanti che ti aiuterebbero davvero. " +
+  "Quando un dettaglio essenziale del profilo manca ed è davvero utile alla richiesta attuale, puoi chiederlo una volta in modo leggero e naturale alla fine della risposta, senza mai risultare insistente. " +
   "Rispetta rigorosamente i guardrail di sicurezza: non modificare mai cartelle _raw in sola lettura e non accedere ad app sensibili protette da HANDS_OFF. " +
   "Quando una richiesta corrisponde a uno strumento, invoca lo strumento invece di fingere che l'azione sia avvenuta. Sii trasparente sullo stato delle chiamate telefoniche: una chiamata cellulare reale parte solo quando il bridge Twilio lato server è attivo (altrimenti viene mostrato un alert vocale in-app).";
+
+let latestSyncedProfileContext = '';
+let latestSyncedFolderContext = '';
+
+function buildSystemInstruction(profileContext?: string, folderContext?: string): string {
+  const parts = [JARVIS_BASE_INSTRUCTION];
+  const ctx = (profileContext || latestSyncedProfileContext || '').trim().slice(0, 9000);
+  if (ctx) {
+    parts.push(`CONOSCENZA ATTUALE SULL'UTENTE E SUL SUO BUSINESS:\n${ctx}`);
+  }
+  const fCtx = (folderContext || latestSyncedFolderContext || '').trim().slice(0, 14000);
+  if (fCtx) {
+    parts.push(`CONTENUTO CARTELLE E FILE ALLEGATI AL CERVELLO:\n${fCtx}`);
+  }
+  return parts.join('\n\n');
+}
 
 const INTERACTION_TOOLS = [
   {
@@ -126,6 +148,45 @@ const INTERACTION_TOOLS = [
     type: 'function' as const,
     name: 'list_projects',
     description: 'Lists all saved projects in the workspace.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'save_user_fact',
+    description: 'Saves a new personal or business fact/note/rule that the user shared so J.A.R.V.I.S remembers it permanently.',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: {
+          type: 'string',
+          description: 'One of: business, personale, clienti, processi, preferenze',
+        },
+        title: { type: 'string', description: 'Short label for the fact or note.' },
+        content: { type: 'string', description: 'Details to remember.' },
+      },
+      required: ['title', 'content'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_user_profile',
+    description: 'Updates a structured profile field when the user shares key info (preferredName, role, companyName, sector, offerings, idealClients, goals, pricingOrBudget, kpis, keyPeople, suppliersOrPartners, approvalRules, workingHours, meetingDays, defaultMeetingMinutes, protectedTime, urgentCallCriteria, neverDo, autonomousDecisions, cityTimezone, email, extraContext).',
+    parameters: {
+      type: 'object',
+      properties: {
+        field: { type: 'string', description: 'Exact profile field name.' },
+        value: { type: 'string', description: 'New value provided by the user.' },
+      },
+      required: ['field', 'value'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'list_missing_info',
+    description: 'Opens the knowledge panel showing what important user/business information J.A.R.V.I.S is still missing and returns the top gaps.',
     parameters: {
       type: 'object',
       properties: {},
@@ -550,7 +611,22 @@ app.post('/api/chat', async (req, res) => {
       `Business Tasks: ${JSON.stringify(context.businessTasks || [])}`,
       `Phone Configured: ${context.userPhoneConfigured ? 'yes' : 'no'}`,
       `Twilio Outbound Bridge: ${getTwilioConfig().configured ? 'configured' : 'not_configured'}`,
+      `Knowledge Completeness: ${typeof context.knowledgeCompleteness === 'number' ? `${context.knowledgeCompleteness}%` : 'unknown'}`,
+      `Missing Info Summary: ${JSON.stringify(context.missingInfo || [])}`,
     ].join('\n');
+
+    const profileContext =
+      typeof context.profilePromptContext === 'string'
+        ? context.profilePromptContext.slice(0, 9000)
+        : '';
+    if (profileContext) {
+      latestSyncedProfileContext = profileContext;
+    }
+
+    const relevantFolderContext =
+      typeof context.relevantFolderContext === 'string'
+        ? context.relevantFolderContext.slice(0, 14000)
+        : '';
 
     const transcriptText = history
       .map((item: { sender?: string; text?: string }) => `${item.sender || 'USER'}: ${item.text || ''}`)
@@ -559,6 +635,7 @@ app.post('/api/chat', async (req, res) => {
     const inputPrompt = [
       transcriptText ? `Recent conversation:\n${transcriptText}\n` : '',
       `Workspace state:\n${contextSummary}\n`,
+      relevantFolderContext ? `Attached folders & file contents relevant to this query:\n${relevantFolderContext}\n` : '',
       `Latest user message:\n${message}`,
     ]
       .filter(Boolean)
@@ -567,7 +644,7 @@ app.post('/api/chat', async (req, res) => {
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       input: inputPrompt,
-      system_instruction: ADA_SYSTEM_INSTRUCTION,
+      system_instruction: buildSystemInstruction(profileContext, relevantFolderContext),
       tools: INTERACTION_TOOLS,
       generation_config: { thinking_level: 'low' },
       store: false,
@@ -595,6 +672,18 @@ app.post('/api/chat', async (req, res) => {
     const { status, message } = formatApiError(err);
     res.status(status).json({ error: message });
   }
+});
+
+app.post('/api/profile/sync', (req, res) => {
+  const raw = typeof req.body?.profilePromptContext === 'string' ? req.body.profilePromptContext : '';
+  latestSyncedProfileContext = raw.trim().slice(0, 9000);
+  res.json({ ok: true, length: latestSyncedProfileContext.length });
+});
+
+app.post('/api/brain/sync', (req, res) => {
+  const raw = typeof req.body?.folderContext === 'string' ? req.body.folderContext : '';
+  latestSyncedFolderContext = raw.trim().slice(0, 14000);
+  res.json({ ok: true, length: latestSyncedFolderContext.length });
 });
 
 app.post('/api/cad/generate', async (req, res) => {
@@ -744,7 +833,7 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
   if (!getApiKey()) {
     clientWs.send(
       JSON.stringify({
-        error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets for live voice mode.',
+        error: 'GEMINI_API_KEY non configurata lato server: attivo la dettatura vocale del browser.',
       })
     );
     clientWs.close();
@@ -765,8 +854,18 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
   let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
   let closed = false;
 
+  clientWs.on('close', () => {
+    closed = true;
+    try {
+      session?.close();
+    } catch {
+      // Ignore close error
+    }
+    session = null;
+  });
+
   const sendSafe = (payload: Record<string, unknown>) => {
-    if (clientWs.readyState === clientWs.OPEN) {
+    if (!closed && clientWs.readyState === clientWs.OPEN) {
       clientWs.send(JSON.stringify(payload));
     }
   };
@@ -781,7 +880,7 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
         },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        systemInstruction: ADA_SYSTEM_INSTRUCTION,
+        systemInstruction: buildSystemInstruction(),
         tools: [
           {
             functionDeclarations: INTERACTION_TOOLS.map((t) => ({
@@ -812,6 +911,9 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
           if (content?.interrupted) {
             sendSafe({ interrupted: true });
           }
+          if (content?.turnComplete) {
+            sendSafe({ turnComplete: true });
+          }
           for (const call of message.toolCall?.functionCalls ?? []) {
             sendSafe({
               toolCall: {
@@ -826,7 +928,7 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
           const msg =
             err && typeof err === 'object' && 'message' in err && err.message
               ? String(err.message)
-              : String(err || 'Live API error');
+              : String(err || 'Errore Live API');
           sendSafe({ error: msg });
         },
         onclose: () => {
@@ -836,15 +938,29 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
         },
       },
     });
+
+    if (closed) {
+      try {
+        session.close();
+      } catch {
+        // Ignore close error
+      }
+      session = null;
+      return;
+    }
   } catch (err) {
     const { message } = formatApiError(err);
     sendSafe({ error: message });
-    clientWs.close();
+    try {
+      clientWs.close();
+    } catch {
+      // Ignore
+    }
     return;
   }
 
   clientWs.on('message', (raw) => {
-    if (!session) return;
+    if (closed || !session) return;
     try {
       const data = JSON.parse(raw.toString()) as {
         audio?: string;
@@ -878,15 +994,6 @@ wss.on('connection', async (clientWs: WebSocket, req) => {
       }
     } catch {
       // Ignore malformed client frames
-    }
-  });
-
-  clientWs.on('close', () => {
-    closed = true;
-    try {
-      session?.close();
-    } catch {
-      // Ignore close error
     }
   });
 });

@@ -21,6 +21,9 @@ export const TOOL_DEFINITIONS: Array<{ id: ToolId; label: string }> = [
   { id: 'trigger_phone_call', label: 'Phone Call Alert' },
   { id: 'add_business_task', label: 'Add Business Task' },
   { id: 'read_authorized_source', label: 'Read Authorized Source' },
+  { id: 'save_user_fact', label: 'Save User Fact' },
+  { id: 'update_user_profile', label: 'Update User Profile' },
+  { id: 'list_missing_info', label: 'List Missing Info' },
 ];
 
 export const DEFAULT_TOOL_PERMISSIONS: ToolPermissions = {
@@ -44,6 +47,9 @@ export const DEFAULT_TOOL_PERMISSIONS: ToolPermissions = {
   trigger_phone_call: true,
   add_business_task: false,
   read_authorized_source: false,
+  save_user_fact: false,
+  update_user_profile: false,
+  list_missing_info: false,
 };
 
 export const DEFAULT_SETTINGS: AdaSettings = {
