@@ -58,6 +58,10 @@ import {
 } from './features/jarvis_abilities/userProfile';
 import { useLiveVoice } from './hooks/useLiveVoice';
 import { appendTranscriptChunk } from './utils/audioResample';
+import {
+  formatToolResultsFallback,
+  type ExecutedToolResult,
+} from './utils/toolReplyFallback';
 import { isValidE164, normalizePhoneNumber } from './utils/phoneBridge';
 import {
   CALM_MALE_TTS_CONFIG,
@@ -311,6 +315,8 @@ export default function App() {
 
   const [inputValue, setInputValue] = useState<string>('');
   const [isChatBusy, setIsChatBusy] = useState<boolean>(false);
+  const [replyPill, setReplyPill] = useState<{ text: string; isError?: boolean } | null>(null);
+  const replyPillTimerRef = useRef<number | null>(null);
 
   // CAD state
   const activeProject = projects[currentProject] ?? projects.default ?? makeDefaultProject('default');
@@ -706,6 +712,11 @@ export default function App() {
           loading: false,
           error: null,
         });
+        return {
+          ok: true,
+          summary: data.summary || '',
+          sources: Array.isArray(data.sources) ? data.sources : [],
+        };
       } catch (err) {
         const msg = (err as Error)?.message || 'Web Agent request failed.';
         setBrowserState({
@@ -716,6 +727,7 @@ export default function App() {
           loading: false,
           error: msg,
         });
+        return { ok: false, error: msg };
       }
     },
     [bringToFront]
@@ -1032,8 +1044,8 @@ export default function App() {
         }
         case 'run_web_agent': {
           const p = String(call.args.prompt || '');
-          void runWebAgent(p);
-          return { status: 'started', prompt: p };
+          const webRes = await runWebAgent(p);
+          return webRes;
         }
         case 'create_project': {
           const name = sanitizeProjectName(String(call.args.name || 'new_project'));
@@ -1462,6 +1474,14 @@ export default function App() {
     };
   }, [isVideoOn, isHandTrackingEnabled, selectedWebcamId, settings.camera_flipped, settings.cursor_sensitivity, appendMessage]);
 
+  const showFloatingReply = useCallback((text: string, isError = false) => {
+    if (replyPillTimerRef.current) window.clearTimeout(replyPillTimerRef.current);
+    setReplyPill({ text, isError });
+    replyPillTimerRef.current = window.setTimeout(() => {
+      setReplyPill(null);
+    }, isError ? 9000 : 12000);
+  }, []);
+
   // Send command (shared by typed chat & browser SpeechRecognition fallback)
   const sendCommandText = useCallback(
     async (rawText: string, options?: { speakReply?: boolean }) => {
@@ -1471,6 +1491,28 @@ export default function App() {
       appendMessage('USER', clean);
       setIsChatBusy(true);
 
+      const requestContext = {
+        project: currentProject,
+        lights: kasaDevices.map((d) => ({ alias: d.alias, ip: d.ip, is_on: d.is_on, brightness: d.brightness })),
+        printers: printers.map((p) => ({ name: p.name, host: p.host, state: p.status.state })),
+        cadName: activeProject.cadSpec?.name || null,
+        authorizedSources: buildBrainContextSummary(brainSources),
+        relevantFolderContext: searchFoldersForPrompt(brainSources, clean, 14000),
+        appointments: appointments.slice(0, 12),
+        businessTasks: businessTasks.slice(0, 15),
+        userPhoneConfigured: Boolean(userPhoneNumber.trim()),
+        profilePromptContext,
+        knowledgeCompleteness: knowledgeGapReport.completenessPercent,
+        missingInfo: knowledgeGapReport.missingItems.slice(0, 5).map((m) => ({
+          label: m.label,
+          priority: m.priority,
+          question: m.question,
+        })),
+      };
+
+      const executedAll: ExecutedToolResult[] = [];
+      let finalText = '';
+
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
@@ -1478,27 +1520,11 @@ export default function App() {
           body: JSON.stringify({
             message: clean,
             history: messages.slice(-8).map((m) => ({ sender: m.sender, text: m.text })),
-            context: {
-              project: currentProject,
-              lights: kasaDevices.map((d) => ({ alias: d.alias, ip: d.ip, is_on: d.is_on, brightness: d.brightness })),
-              printers: printers.map((p) => ({ name: p.name, host: p.host, state: p.status.state })),
-              cadName: activeProject.cadSpec?.name || null,
-              authorizedSources: buildBrainContextSummary(brainSources),
-              relevantFolderContext: searchFoldersForPrompt(brainSources, clean, 14000),
-              appointments: appointments.slice(0, 12),
-              businessTasks: businessTasks.slice(0, 15),
-              userPhoneConfigured: Boolean(userPhoneNumber.trim()),
-              profilePromptContext,
-              knowledgeCompleteness: knowledgeGapReport.completenessPercent,
-              missingInfo: knowledgeGapReport.missingItems.slice(0, 5).map((m) => ({
-                label: m.label,
-                priority: m.priority,
-                question: m.question,
-              })),
-            },
+            context: requestContext,
           }),
         });
-        const data = (await res.json()) as {
+        let data = (await res.json()) as {
+          interactionId?: string | null;
           text?: string;
           toolCalls?: PendingToolExecution[];
           error?: string;
@@ -1507,17 +1533,85 @@ export default function App() {
           throw new Error(data.error || `Server error (${res.status})`);
         }
 
-        if (data.text) {
-          appendMessage('ADA', data.text);
-          speakText(data.text, Boolean(options?.speakReply));
-        }
-        if (Array.isArray(data.toolCalls)) {
-          for (const tc of data.toolCalls) {
-            await executeToolCall(tc);
+        const collectedText: string[] = [];
+        if (data.text?.trim()) collectedText.push(data.text.trim());
+
+        // Autonomous multi-step tool loop: execute every requested tool and feed results back to Gemini
+        let currentInteractionId = data.interactionId || null;
+        let pendingCalls = Array.isArray(data.toolCalls) ? data.toolCalls : [];
+        let stepsLeft = 3;
+
+        while (pendingCalls.length > 0 && stepsLeft > 0) {
+          stepsLeft -= 1;
+          const stepResults: ExecutedToolResult[] = [];
+          for (const tc of pendingCalls) {
+            const toolResult = await executeToolCall(tc);
+            const record: ExecutedToolResult = {
+              id: tc.id,
+              name: tc.name,
+              args: tc.args,
+              result: toolResult,
+            };
+            stepResults.push(record);
+            executedAll.push(record);
+          }
+
+          if (!currentInteractionId) break;
+
+          try {
+            const contRes = await fetch('/api/chat/continue', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                previousInteractionId: currentInteractionId,
+                toolResults: stepResults.map((r) => ({
+                  id: r.id,
+                  name: r.name,
+                  result: r.result,
+                })),
+                context: {
+                  profilePromptContext,
+                  relevantFolderContext: requestContext.relevantFolderContext,
+                },
+              }),
+            });
+            const contData = (await contRes.json()) as {
+              interactionId?: string | null;
+              text?: string;
+              toolCalls?: PendingToolExecution[];
+              error?: string;
+            };
+            if (!contRes.ok || contData.error) {
+              break;
+            }
+            data = contData;
+            currentInteractionId = contData.interactionId || null;
+            if (contData.text?.trim()) collectedText.push(contData.text.trim());
+            pendingCalls = Array.isArray(contData.toolCalls) ? contData.toolCalls : [];
+          } catch {
+            break;
           }
         }
+
+        finalText = collectedText.join('\n').trim();
+        if (!finalText && executedAll.length > 0) {
+          finalText = formatToolResultsFallback(executedAll);
+        }
+        if (!finalText) {
+          finalText = 'Ricevuto, signore. Non ho ricevuto testo dal modello: prova a riformulare brevemente la richiesta.';
+        }
+
+        appendMessage('ADA', finalText);
+        speakText(finalText, Boolean(options?.speakReply));
+        if (!showChatDrawer) {
+          showFloatingReply(finalText, false);
+        }
       } catch (err) {
-        appendMessage('SYSTEM', (err as Error)?.message || 'Impossibile raggiungere il server di J.A.R.V.I.S.', { error: true });
+        const errMsg = (err as Error)?.message || 'Impossibile raggiungere il server di J.A.R.V.I.S.';
+        appendMessage('SYSTEM', errMsg, { error: true });
+        if (!showChatDrawer) {
+          showFloatingReply(errMsg, true);
+        }
       } finally {
         setIsChatBusy(false);
       }
@@ -1539,6 +1633,8 @@ export default function App() {
       printers,
       profilePromptContext,
       resetLiveTurn,
+      showChatDrawer,
+      showFloatingReply,
       speakText,
       userPhoneNumber,
     ]
@@ -1996,11 +2092,19 @@ export default function App() {
             />
             <div className="min-w-0 flex-1">
               <div className="font-semibold text-[11px] leading-tight truncate">
-                {micBannerError || liveVoice.statusMessage || 'Microfono attivo'}
+                {micBannerError ||
+                  (isChatBusy
+                    ? 'J.A.R.V.I.S sta analizzando ed eseguendo…'
+                    : liveVoice.statusMessage || 'Microfono attivo')}
               </div>
               {!micBannerError && liveVoice.interimTranscript && (
                 <div className="text-[11px] text-slate-600 truncate mt-0.5">
                   “{liveVoice.interimTranscript}”
+                </div>
+              )}
+              {!micBannerError && !liveVoice.interimTranscript && !isChatBusy && replyPill?.text && (
+                <div className="text-[11px] text-slate-700 line-clamp-2 mt-0.5">
+                  {replyPill.text}
                 </div>
               )}
             </div>
@@ -2024,6 +2128,48 @@ export default function App() {
             )}
           </div>
         ) : null}
+
+        {/* Floating Reply Pill when Chat Drawer is closed */}
+        {!showChatDrawer && !micBannerError && !(isConnected && !isMuted) && (isChatBusy || replyPill) && (
+          <div
+            data-testid="jarvis-reply-pill"
+            className={`fixed left-1/2 -translate-x-1/2 z-[61] max-w-[min(520px,calc(100vw-24px))] px-4 py-2.5 rounded-2xl border shadow-[0_8px_28px_rgba(15,23,42,0.10)] flex items-start gap-2.5 text-xs pointer-events-auto ${
+              replyPill?.isError
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-white border-sky-200 text-slate-800'
+            }`}
+            style={{ bottom: 138 }}
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 mt-1.5 ${
+                replyPill?.isError
+                  ? 'bg-red-500'
+                  : isChatBusy
+                    ? 'bg-sky-500 animate-pulse'
+                    : 'bg-emerald-500'
+              }`}
+            />
+            <div className="min-w-0 flex-1 leading-snug">
+              {isChatBusy ? (
+                <span className="text-[11px] font-semibold text-sky-800">
+                  J.A.R.V.I.S sta analizzando ed eseguendo…
+                </span>
+              ) : (
+                <span className="text-[11px] line-clamp-3">{replyPill?.text}</span>
+              )}
+            </div>
+            {!isChatBusy && replyPill && (
+              <button
+                type="button"
+                onClick={() => setReplyPill(null)}
+                aria-label="Chiudi risposta"
+                className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 hover:bg-slate-100 cursor-pointer shrink-0"
+              >
+                OK
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Bottom Tools Dock */}
         <ToolsModule

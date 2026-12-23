@@ -13,6 +13,7 @@ import {
   maskPhoneNumber,
   normalizePhoneNumber,
 } from './src/utils/phoneBridge.ts';
+import { extractAllModelOutputText } from './src/utils/toolReplyFallback.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,7 +66,8 @@ const JARVIS_BASE_INSTRUCTION =
   "Quando ti chiede 'cosa ti manca?', 'cosa non sai di me?' o 'che informazioni vuoi?', chiama list_missing_info e digli con semplicità le 2-3 cose più importanti che ti aiuterebbero davvero. " +
   "Quando un dettaglio essenziale del profilo manca ed è davvero utile alla richiesta attuale, puoi chiederlo una volta in modo leggero e naturale alla fine della risposta, senza mai risultare insistente. " +
   "Rispetta rigorosamente i guardrail di sicurezza: non modificare mai cartelle _raw in sola lettura e non accedere ad app sensibili protette da HANDS_OFF. " +
-  "Quando una richiesta corrisponde a uno strumento, invoca lo strumento invece di fingere che l'azione sia avvenuta. Sii trasparente sullo stato delle chiamate telefoniche: una chiamata cellulare reale parte solo quando il bridge Twilio lato server è attivo (altrimenti viene mostrato un alert vocale in-app).";
+  "Se l'informazione richiesta è già presente nel contesto (appuntamenti, attività, cartelle e file allegati, profilo, info mancanti, luci, stampanti), rispondi SUBITO direttamente in modo chiaro e naturale senza fare chiamate ridondanti di sola lettura. Quando invece devi ESEGUIRE un'azione (creare/prenotare/salvare/aggiungere/accendere/chiamare/cercare sul web/generare CAD/aprire un pannello richiesto), invoca subito lo strumento in autonomia e dopo aver ricevuto il risultato rispondi SEMPRE in italiano spiegando esattamente cosa hai trovato o svolto. " +
+  "Sii trasparente sullo stato delle chiamate telefoniche: una chiamata cellulare reale parte solo quando il bridge Twilio lato server è attivo (altrimenti viene mostrato un alert vocale in-app).";
 
 let latestSyncedProfileContext = '';
 let latestSyncedFolderContext = '';
@@ -642,12 +644,12 @@ app.post('/api/chat', async (req, res) => {
       .join('\n');
 
     const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       input: inputPrompt,
       system_instruction: buildSystemInstruction(profileContext, relevantFolderContext),
       tools: INTERACTION_TOOLS,
-      generation_config: { thinking_level: 'low' },
-      store: false,
+      generation_config: { thinking_level: 'minimal' },
+      store: true,
     });
 
     const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
@@ -664,8 +666,87 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
+    const replyText = extractAllModelOutputText(
+      interaction as unknown as { output_text?: string; steps?: Array<Record<string, unknown>> }
+    );
+
     res.json({
-      text: interaction.output_text?.trim() || '',
+      interactionId: typeof interaction.id === 'string' ? interaction.id : null,
+      text: replyText,
+      toolCalls,
+    });
+  } catch (err) {
+    const { status, message } = formatApiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/chat/continue', async (req, res) => {
+  if (!getApiKey()) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to chat with J.A.R.V.I.S.',
+    });
+    return;
+  }
+  try {
+    const previousInteractionId = String(req.body?.previousInteractionId || '').trim();
+    const toolResults = Array.isArray(req.body?.toolResults) ? req.body.toolResults : [];
+    const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : {};
+
+    if (!previousInteractionId || toolResults.length === 0) {
+      res.status(400).json({ error: 'previousInteractionId and toolResults are required.' });
+      return;
+    }
+
+    const profileContext =
+      typeof context.profilePromptContext === 'string'
+        ? context.profilePromptContext.slice(0, 9000)
+        : '';
+    const relevantFolderContext =
+      typeof context.relevantFolderContext === 'string'
+        ? context.relevantFolderContext.slice(0, 14000)
+        : '';
+
+    const functionResultSteps = toolResults.map(
+      (item: { id?: string; name?: string; result?: unknown }) => ({
+        type: 'function_result' as const,
+        call_id: String(item.id || ''),
+        name: String(item.name || ''),
+        result: JSON.stringify(item.result ?? {}),
+      })
+    );
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-3.5-flash-lite',
+      previous_interaction_id: previousInteractionId,
+      input: functionResultSteps,
+      system_instruction: buildSystemInstruction(profileContext, relevantFolderContext),
+      tools: INTERACTION_TOOLS,
+      generation_config: { thinking_level: 'minimal' },
+      store: true,
+    });
+
+    const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+    for (const step of (interaction.steps ?? []) as Array<Record<string, unknown>>) {
+      if (step.type === 'function_call') {
+        toolCalls.push({
+          id: String(step.id || `call_${Date.now()}_${toolCalls.length}`),
+          name: String(step.name || ''),
+          args:
+            step.arguments && typeof step.arguments === 'object'
+              ? (step.arguments as Record<string, unknown>)
+              : {},
+        });
+      }
+    }
+
+    const replyText = extractAllModelOutputText(
+      interaction as unknown as { output_text?: string; steps?: Array<Record<string, unknown>> }
+    );
+
+    res.json({
+      interactionId: typeof interaction.id === 'string' ? interaction.id : null,
+      text: replyText,
       toolCalls,
     });
   } catch (err) {

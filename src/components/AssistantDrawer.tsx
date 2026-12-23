@@ -234,6 +234,12 @@ export default function AssistantDrawer({
               </div>
             );
           })}
+          {isBusy && (
+            <div className="rounded-xl border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-800 mr-2 flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse shrink-0" />
+              <span>Sto capendo la richiesta ed eseguendo…</span>
+            </div>
+          )}
         </div>
 
         {/* Input Composer */}
