@@ -21,6 +21,7 @@ import {
   type CurrencyRates,
   type SupportedCurrency,
 } from '../utils/currency';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 export type SelectedOS = 'windows' | 'macos';
 
@@ -56,40 +57,40 @@ const SHOWCASE_PANELS = [
 const WORKFLOW_STEPS = [
   {
     number: '01',
-    title: 'Scegli il tuo pacchetto',
+    title: 'Scegli il pacchetto e autorizza',
     description:
-      'Seleziona Windows o macOS per preparare la configurazione guidata del tuo ambiente locale o cloud.',
+      'Seleziona Windows o macOS e conferma il permesso di installazione richiesto dal browser sul tuo computer: nessun terminale.',
   },
   {
     number: '02',
-    title: 'Configura Workspace & Account',
+    title: 'Trova l’icona sul tuo PC',
     description:
-      'Imposta nome workspace, titolare, eventuale password protetta (hash scrypt lato server) e verifica delle variabili in .env.',
+      'L’icona J.A.R.V.I.S compare subito su Desktop, menu Start o Dock come una vera app dedicata.',
   },
   {
     number: '03',
-    title: 'Collega le tue fonti e inizia',
+    title: 'Apri l’app ed entra subito',
     description:
-      'Importa solo le cartelle che desideri, mantenendo archivi sensibili bloccati in sola lettura e zero dati di terzi.',
+      'Appena clicchi sull’icona entri direttamente nella zona di accesso e configurazione del tuo workspace privato.',
   },
 ] as const;
 
 const FAQ_ITEMS = [
   {
+    q: 'Devo usare il terminale o scrivere comandi per installare?',
+    a: 'No. L’installazione avviene tramite il permesso di sistema richiesto direttamente dal browser sul tuo PC o Mac: confermi e l’icona J.A.R.V.I.S viene aggiunta sul computer.',
+  },
+  {
+    q: 'Cosa vedo appena apro l’icona installata?',
+    a: 'L’app si apre in finestra dedicata direttamente nella zona di accesso e configurazione del tuo workspace, saltando la pagina di presentazione.',
+  },
+  {
     q: 'Dove vengono salvate le chiavi API e le password?',
     a: 'Le chiavi API (Gemini e Twilio opzionale) vivono esclusivamente lato server nel file .env o nei Secrets del provider. Non vengono mai inserite nel browser né salvate in localStorage.',
   },
   {
-    q: 'Il pacchetto contiene dati di esempio o account già configurati?',
-    a: 'No. Ogni installazione parte da uno stato completamente pulito: nessuna cronologia, nessun numero di telefono, nessuna cartella precaricata e nessun dispositivo IP impostato.',
-  },
-  {
-    q: 'Qual è la differenza tra Windows e macOS?',
-    a: 'La scelta imposta il profilo del pacchetto nel setup guidato. L’interfaccia web e il motore Node.js funzionano in modo identico su Windows 10/11 (64-bit) e macOS (Apple Silicon & Intel).',
-  },
-  {
     q: 'Posso azzerare tutto e ricominciare da capo?',
-    a: 'Sì. Da Settings → Clean Reset puoi svuotare tutti i dati del browser in qualsiasi momento e riaprire la schermata iniziale di configurazione.',
+    a: 'Sì. Da Settings → Clean Reset puoi svuotare tutti i dati del browser in qualsiasi momento e riaprire la schermata iniziale di accesso.',
   },
 ] as const;
 
@@ -148,11 +149,16 @@ interface PackageCardsProps {
   ratesSource: 'live' | 'fallback';
   onCurrencyChange: (next: SupportedCurrency) => void;
   selectorId: string;
+  isInstallable: boolean;
+  isInstalled: boolean;
+  installingOS: SelectedOS | null;
+  selectedInstallOS: SelectedOS | null;
+  installStatus: 'idle' | 'accepted' | 'dismissed' | 'guide';
   downloadingOS: SelectedOS | null;
-  downloadedOS: SelectedOS | null;
   downloadError: string | null;
-  onDownload: (os: SelectedOS) => void;
-  onContinueSetup: (os: SelectedOS) => void;
+  onInstallOS: (os: SelectedOS) => void;
+  onDownloadOfflineZip: (os: SelectedOS) => void;
+  onAccess: (os?: SelectedOS) => void;
 }
 
 function PackageCards({
@@ -161,16 +167,19 @@ function PackageCards({
   ratesSource,
   onCurrencyChange,
   selectorId,
+  isInstallable,
+  isInstalled,
+  installingOS,
+  selectedInstallOS,
+  installStatus,
   downloadingOS,
-  downloadedOS,
   downloadError,
-  onDownload,
-  onContinueSetup,
+  onInstallOS,
+  onDownloadOfflineZip,
+  onAccess,
 }: PackageCardsProps) {
-  const isWinLoading = downloadingOS === 'windows';
-  const isMacLoading = downloadingOS === 'macos';
-  const isWinDone = downloadedOS === 'windows';
-  const isMacDone = downloadedOS === 'macos';
+  const isWinLoading = installingOS === 'windows';
+  const isMacLoading = installingOS === 'macos';
   const convertedAmount = convertUsdPrice(BASE_PRICE_USD, currency, rates);
   const formattedPrice = formatCurrencyPrice(convertedAmount, currency);
   const baseUsdLabel = formatCurrencyPrice(BASE_PRICE_USD, 'USD');
@@ -223,25 +232,25 @@ function PackageCards({
               )}
             </p>
             <p className="text-sm text-neutral-600 leading-relaxed mb-6">
-              Scarica <span className="font-semibold text-black">JARVIS-Windows.zip</span> con installer automatico <span className="font-semibold text-black">Installa-JARVIS.bat</span>, ambiente pulito e zero dati precaricati.
+              Conferma il permesso richiesto dal PC per installare l’icona di <span className="font-semibold text-black">J.A.R.V.I.S</span> sul Desktop e nel menu Start. Zero terminale.
             </p>
           </div>
 
           <button
             type="button"
-            disabled={downloadingOS !== null}
-            onClick={() => onDownload('windows')}
+            disabled={installingOS !== null}
+            onClick={() => onInstallOS('windows')}
             className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-black hover:bg-neutral-800 disabled:bg-neutral-400 text-white text-sm font-semibold tracking-wide transition-colors cursor-pointer disabled:cursor-wait whitespace-nowrap"
           >
             {isWinLoading ? (
               <>
                 <Loader2 size={16} className="animate-spin" />
-                Preparazione pacchetto...
+                Richiesta permesso...
               </>
-            ) : isWinDone ? (
+            ) : isInstalled && selectedInstallOS === 'windows' ? (
               <>
                 <Check size={16} />
-                Scarica di nuovo (.zip)
+                Installato su Windows
               </>
             ) : (
               <>
@@ -275,25 +284,25 @@ function PackageCards({
               )}
             </p>
             <p className="text-sm text-neutral-600 leading-relaxed mb-6">
-              Scarica <span className="font-semibold text-black">JARVIS-macOS.zip</span> con installer automatico <span className="font-semibold text-black">Installa-JARVIS.command</span>, script bash e configurazione pulita.
+              Conferma il permesso richiesto dal Mac per installare l’icona di <span className="font-semibold text-black">J.A.R.V.I.S</span> nel Dock e in Applicazioni. Zero terminale.
             </p>
           </div>
 
           <button
             type="button"
-            disabled={downloadingOS !== null}
-            onClick={() => onDownload('macos')}
+            disabled={installingOS !== null}
+            onClick={() => onInstallOS('macos')}
             className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-black hover:bg-neutral-800 disabled:bg-neutral-400 text-white text-sm font-semibold tracking-wide transition-colors cursor-pointer disabled:cursor-wait whitespace-nowrap"
           >
             {isMacLoading ? (
               <>
                 <Loader2 size={16} className="animate-spin" />
-                Preparazione pacchetto...
+                Richiesta permesso...
               </>
-            ) : isMacDone ? (
+            ) : isInstalled && selectedInstallOS === 'macos' ? (
               <>
                 <Check size={16} />
-                Scarica di nuovo (.zip)
+                Installato su macOS
               </>
             ) : (
               <>
@@ -305,6 +314,96 @@ function PackageCards({
         </article>
       </div>
 
+      {/* Install Status / Native Permission Guide */}
+      {(installStatus === 'accepted' || isInstalled) && (
+        <div
+          role="status"
+          data-testid={`install-success-${selectorId}`}
+          className="rounded-xl border border-black bg-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-center gap-3.5">
+            <img
+              src="/pwa-192x192.png"
+              alt="Icona J.A.R.V.I.S"
+              className="w-11 h-11 rounded-xl shrink-0"
+            />
+            <div className="space-y-0.5">
+              <p className="text-sm font-bold text-black">
+                J.A.R.V.I.S è installato sul tuo computer
+              </p>
+              <p className="text-xs text-neutral-600 leading-relaxed">
+                Trovi l’icona sul Desktop / menu Start / Dock: appena la apri entri direttamente nella zona di accesso.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onAccess(selectedInstallOS ?? undefined)}
+            className="self-start sm:self-auto px-4 py-2.5 rounded-lg bg-black hover:bg-neutral-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Accedi ora
+            <ArrowRight size={14} />
+          </button>
+        </div>
+      )}
+
+      {installStatus === 'guide' && selectedInstallOS && !isInstalled && (
+        <div
+          role="status"
+          data-testid={`install-guide-${selectorId}`}
+          className="rounded-xl border border-neutral-300 bg-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3.5">
+            <img
+              src="/pwa-192x192.png"
+              alt="Icona J.A.R.V.I.S"
+              className="w-11 h-11 rounded-xl shrink-0 mt-0.5"
+            />
+            <div className="space-y-1">
+              <p className="text-sm font-bold text-black">
+                {isInstallable
+                  ? 'Conferma il permesso richiesto dal browser per installare l’icona.'
+                  : selectedInstallOS === 'windows'
+                  ? 'Aggiungi l’icona J.A.R.V.I.S su Windows'
+                  : 'Aggiungi l’icona J.A.R.V.I.S su macOS'}
+              </p>
+              <p className="text-xs text-neutral-600 leading-relaxed">
+                {selectedInstallOS === 'windows'
+                  ? 'Su Chrome o Edge clicca l’icona "Installa app" nella barra degli indirizzi in alto a destra e conferma il permesso: l’icona apparirà sul Desktop e nel menu Start.'
+                  : 'Su Safari clicca File → "Aggiungi al Dock". Su Chrome clicca l’icona "Installa app" nella barra degli indirizzi e conferma: l’icona apparirà nel Dock.'}
+              </p>
+              <button
+                type="button"
+                disabled={downloadingOS !== null}
+                onClick={() => onDownloadOfflineZip(selectedInstallOS)}
+                className="pt-1 text-xs font-medium text-neutral-500 hover:text-black underline underline-offset-2 cursor-pointer"
+              >
+                {downloadingOS === selectedInstallOS
+                  ? 'Preparazione pacchetto...'
+                  : `Oppure scarica l’archivio offline (${selectedInstallOS === 'windows' ? 'JARVIS-Windows.zip' : 'JARVIS-macOS.zip'})`}
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onAccess(selectedInstallOS)}
+            className="self-start sm:self-auto px-4 py-2.5 rounded-lg bg-black hover:bg-neutral-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Accedi
+            <ArrowRight size={14} />
+          </button>
+        </div>
+      )}
+
+      {installStatus === 'dismissed' && (
+        <div
+          role="status"
+          className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-700"
+        >
+          Installazione annullata. Puoi cliccare di nuovo sul pacchetto quando vuoi per concedere il permesso al PC.
+        </div>
+      )}
+
       {downloadError && (
         <div
           role="alert"
@@ -314,28 +413,27 @@ function PackageCards({
         </div>
       )}
 
-      {downloadedOS && !downloadError && (
-        <div
-          role="status"
-          data-testid="download-ready-banner"
-          className="rounded-xl border border-neutral-300 bg-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-        >
-          <div className="space-y-1">
-            <p className="text-sm font-semibold text-black">
-              Download di {downloadedOS === 'windows' ? 'JARVIS-Windows.zip' : 'JARVIS-macOS.zip'} avviato
-            </p>
-            <p className="text-xs text-neutral-600 leading-relaxed">
-              {downloadedOS === 'windows'
-                ? 'Estrai la cartella e fai doppio clic su Installa-JARVIS.bat per installare e avviare J.A.R.V.I.S sul tuo computer (richiede Node.js 20+).'
-                : 'Estrai la cartella e fai doppio clic su Installa-JARVIS.command (al primo avvio: clic destro → Apri) per installare e avviare J.A.R.V.I.S sul tuo Mac (richiede Node.js 20+).'}
-            </p>
+      {/* Access Zone lives strictly inside the Packages area */}
+      {installStatus !== 'guide' && installStatus !== 'accepted' && !isInstalled && (
+        <div className="pt-3 border-t border-neutral-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/pwa-192x192.png"
+              alt=""
+              aria-hidden="true"
+              className="w-6 h-6 rounded-md shrink-0"
+            />
+            <span className="text-xs text-neutral-600">
+              Hai già l’icona J.A.R.V.I.S installata sul tuo PC?
+            </span>
           </div>
           <button
             type="button"
-            onClick={() => onContinueSetup(downloadedOS)}
-            className="self-start sm:self-auto px-4 py-2.5 rounded-lg bg-black hover:bg-neutral-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            data-testid={`packages-access-${selectorId}`}
+            onClick={() => onAccess(selectedInstallOS ?? undefined)}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-neutral-300 hover:border-black bg-white text-xs sm:text-sm font-semibold text-black transition-colors whitespace-nowrap cursor-pointer"
           >
-            Apri J.A.R.V.I.S SETUP
+            Accedi
             <ArrowRight size={14} />
           </button>
         </div>
@@ -345,11 +443,14 @@ function PackageCards({
 }
 
 export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) {
+  const { isInstallable, isInstalled, triggerInstallPrompt } = usePWAInstall();
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
+  const [installingOS, setInstallingOS] = useState<SelectedOS | null>(null);
+  const [selectedInstallOS, setSelectedInstallOS] = useState<SelectedOS | null>(null);
+  const [installStatus, setInstallStatus] = useState<'idle' | 'accepted' | 'dismissed' | 'guide'>('idle');
   const [downloadingOS, setDownloadingOS] = useState<SelectedOS | null>(null);
-  const [downloadedOS, setDownloadedOS] = useState<SelectedOS | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [currency, setCurrency] = useState<SupportedCurrency>('USD');
   const [rates, setRates] = useState<CurrencyRates>(() => getDefaultCurrencyRates());
@@ -372,7 +473,29 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
     };
   }, []);
 
-  const handleRealDownload = async (os: SelectedOS) => {
+  const handleInstallOS = async (os: SelectedOS) => {
+    setDownloadError(null);
+    setSelectedInstallOS(os);
+    if (isInstallable) {
+      setInstallingOS(os);
+      try {
+        const result = await triggerInstallPrompt();
+        if (result === 'accepted') {
+          setInstallStatus('accepted');
+        } else if (result === 'dismissed') {
+          setInstallStatus('dismissed');
+        } else {
+          setInstallStatus('guide');
+        }
+      } finally {
+        setInstallingOS(null);
+      }
+      return;
+    }
+    setInstallStatus('guide');
+  };
+
+  const handleOfflineZip = async (os: SelectedOS) => {
     if (downloadingOS) return;
     setDownloadError(null);
     setDownloadingOS(os);
@@ -393,15 +516,23 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
       anchor.click();
       document.body.removeChild(anchor);
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      setDownloadedOS(os);
     } catch (err) {
       setDownloadError(
         err instanceof Error
           ? err.message
-          : 'Impossibile scaricare il pacchetto in questo momento. Riprova.'
+          : 'Impossibile scaricare l’archivio in questo momento.'
       );
     } finally {
       setDownloadingOS(null);
+    }
+  };
+
+  const handleAccessFromPackages = (os?: SelectedOS) => {
+    setDownloadModalOpen(false);
+    if (os) {
+      onSelectOS(os);
+    } else {
+      onAccess();
     }
   };
 
@@ -481,15 +612,8 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
             </nav>
           </div>
 
-          {/* Right: Accedi + Scarica (Black Primary Button) */}
+          {/* Right: Scarica (Black Primary Button — Accedi lives inside Packages) */}
           <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={onAccess}
-              className="px-4 py-2 rounded-md text-sm font-semibold text-neutral-900 hover:bg-neutral-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Accedi
-            </button>
             <button
               type="button"
               onClick={() => setDownloadModalOpen(true)}
@@ -619,25 +743,16 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
           id="download"
           className="max-w-[1200px] mx-auto px-5 sm:px-8 py-20 sm:py-24 border-b border-neutral-200"
         >
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
-            <div className="max-w-2xl">
-              <h2
-                className="text-3xl sm:text-4xl font-extrabold tracking-tight text-black mb-3"
-                style={{ textWrap: 'balance' }}
-              >
-                Scegli il pacchetto per il tuo sistema
-              </h2>
-              <p className="text-base text-neutral-600 leading-relaxed">
-                Ambiente pulito pronto all’attivazione immediata. Seleziona il sistema operativo per passare alla configurazione guidata del tuo workspace.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={onAccess}
-              className="self-start md:self-auto px-4 py-2 rounded-md border border-neutral-300 hover:border-black text-sm font-semibold text-black inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          <div className="mb-10 max-w-2xl">
+            <h2
+              className="text-3xl sm:text-4xl font-extrabold tracking-tight text-black mb-3"
+              style={{ textWrap: 'balance' }}
             >
-              Hai già configurato? Accedi <ArrowRight size={15} />
-            </button>
+              Scegli il pacchetto per il tuo sistema
+            </h2>
+            <p className="text-base text-neutral-600 leading-relaxed">
+              Installa l’icona di J.A.R.V.I.S direttamente sul tuo computer concedendo il permesso richiesto dal browser. Appena la apri trovi subito la zona di accesso.
+            </p>
           </div>
 
           <PackageCards
@@ -646,11 +761,16 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
             ratesSource={ratesSource}
             onCurrencyChange={setCurrency}
             selectorId="section"
+            isInstallable={isInstallable}
+            isInstalled={isInstalled}
+            installingOS={installingOS}
+            selectedInstallOS={selectedInstallOS}
+            installStatus={installStatus}
             downloadingOS={downloadingOS}
-            downloadedOS={downloadedOS}
             downloadError={downloadError}
-            onDownload={handleRealDownload}
-            onContinueSetup={onSelectOS}
+            onInstallOS={handleInstallOS}
+            onDownloadOfflineZip={handleOfflineZip}
+            onAccess={handleAccessFromPackages}
           />
         </section>
 
@@ -781,14 +901,7 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
               onClick={() => scrollToSection('download')}
               className="hover:text-black transition-colors cursor-pointer"
             >
-              Download
-            </button>
-            <button
-              type="button"
-              onClick={onAccess}
-              className="hover:text-black transition-colors cursor-pointer"
-            >
-              Accedi
+              Pacchetti
             </button>
             <span aria-hidden="true">·</span>
             <span>LICENSE · SECURITY · PRIVACY</span>
@@ -835,14 +948,16 @@ export default function LandingPage({ onAccess, onSelectOS }: LandingPageProps) 
               ratesSource={ratesSource}
               onCurrencyChange={setCurrency}
               selectorId="modal"
+              isInstallable={isInstallable}
+              isInstalled={isInstalled}
+              installingOS={installingOS}
+              selectedInstallOS={selectedInstallOS}
+              installStatus={installStatus}
               downloadingOS={downloadingOS}
-              downloadedOS={downloadedOS}
               downloadError={downloadError}
-              onDownload={handleRealDownload}
-              onContinueSetup={(os) => {
-                setDownloadModalOpen(false);
-                onSelectOS(os);
-              }}
+              onInstallOS={handleInstallOS}
+              onDownloadOfflineZip={handleOfflineZip}
+              onAccess={handleAccessFromPackages}
             />
           </div>
         </div>

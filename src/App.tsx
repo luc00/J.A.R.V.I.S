@@ -67,6 +67,7 @@ import {
   normalizeOnboardingConfig,
   type OnboardingConfig,
 } from './utils/onboardingState';
+import { detectIsStandalone, shouldBypassLanding } from './utils/entryMode';
 import { isValidE164, normalizePhoneNumber } from './utils/phoneBridge';
 import {
   CALM_MALE_TTS_CONFIG,
@@ -264,9 +265,14 @@ export default function App() {
   const [onboarding, setOnboarding] = useState<OnboardingConfig>(
     initial.onboarding ?? DEFAULT_EMPTY_ONBOARDING
   );
-  const [showLanding, setShowLanding] = useState<boolean>(
-    () => !isOnboardingComplete(initial.onboarding)
-  );
+  const [showLanding, setShowLanding] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return !isOnboardingComplete(initial.onboarding);
+    return !shouldBypassLanding({
+      onboardingComplete: isOnboardingComplete(initial.onboarding),
+      search: window.location.search,
+      isStandalone: detectIsStandalone(),
+    });
+  });
   const [selectedOS, setSelectedOS] = useState<SelectedOS | null>(null);
   // Ephemeral session token kept in React memory only (never written to localStorage)
   const [, setSessionToken] = useState<string | null>(null);
