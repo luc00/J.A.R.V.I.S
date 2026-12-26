@@ -10,22 +10,22 @@ import {
 } from './phoneBridge.ts';
 
 test('normalizePhoneNumber strips formatting and converts 00 prefix', () => {
-  assert.equal(normalizePhoneNumber('+39 329 245 0020'), '+393292450020');
-  assert.equal(normalizePhoneNumber('0039-329-245-0020'), '+393292450020');
-  assert.equal(normalizePhoneNumber('(+39) 329.245.0020'), '+393292450020');
+  assert.equal(normalizePhoneNumber('+39 000 111 2222'), '+390001112222');
+  assert.equal(normalizePhoneNumber('0039-000-111-2222'), '+390001112222');
+  assert.equal(normalizePhoneNumber('(+39) 000.111.2222'), '+390001112222');
 });
 
 test('isValidE164 accepts valid international numbers and rejects invalid input', () => {
-  assert.equal(isValidE164('+393292450020'), true);
+  assert.equal(isValidE164('+390001112222'), true);
   assert.equal(isValidE164('+14155552671'), true);
-  assert.equal(isValidE164('3292450020'), false);
+  assert.equal(isValidE164('0001112222'), false);
   assert.equal(isValidE164('+039123456'), false);
   assert.equal(isValidE164('+39<script>'), false);
   assert.equal(isValidE164('+123'), false);
 });
 
 test('maskPhoneNumber hides middle digits safely', () => {
-  assert.equal(maskPhoneNumber('+393292450020'), '+39 ••• •• 0020');
+  assert.equal(maskPhoneNumber('+390001112222'), '+39 ••• •• 2222');
   assert.equal(maskPhoneNumber(''), null);
   assert.equal(maskPhoneNumber(null), null);
 });

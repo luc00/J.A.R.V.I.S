@@ -23,7 +23,6 @@ interface NeuralBrain3DProps {
   isThinking: boolean;
   intensity: number;
   onSelectNode: (node: BrainSourceNode) => void;
-  onOpenSources: () => void;
 }
 
 const CATEGORY_HEX: Record<BrainSourceCategory, { hex: number; css: string; label: string }> = {
@@ -92,7 +91,6 @@ export default function NeuralBrain3D({
   isThinking,
   intensity,
   onSelectNode,
-  onOpenSources,
 }: NeuralBrain3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const labelElsRef = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -861,17 +859,6 @@ export default function NeuralBrain3D({
           {webglError}
         </div>
       )}
-
-      {/* Subtle corner action bar on pure white — NO backdrop-blur over WebGL */}
-      <div className="pointer-events-none fixed top-[60px] left-4 right-4 z-[22] flex items-center justify-end text-[10px] tracking-[0.14em] text-slate-600">
-        <button
-          type="button"
-          onClick={onOpenSources}
-          className="pointer-events-auto bg-white/95 hover:bg-sky-50 border border-slate-200 hover:border-sky-300 px-2.5 py-1 rounded-full shadow-xs text-[10px] font-bold text-sky-700 tracking-wider uppercase transition-colors cursor-pointer"
-        >
-          + Fonti
-        </button>
-      </div>
 
       {/* Hover tooltip (pure white solid card, no backdrop-filter) */}
       {hoveredNode && (

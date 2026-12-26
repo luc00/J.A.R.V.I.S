@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
@@ -14,6 +15,17 @@ import {
   normalizePhoneNumber,
 } from './src/utils/phoneBridge.ts';
 import { extractAllModelOutputText } from './src/utils/toolReplyFallback.ts';
+import {
+  buildInstallerZip,
+  getInstallerFilename,
+  parseInstallerOS,
+} from './src/utils/packageBuilder.ts';
+import {
+  BASE_PRICE_USD,
+  getDefaultCurrencyRates,
+  sanitizeRatesMap,
+  type CurrencyRates,
+} from './src/utils/currency.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,6 +48,48 @@ function getTwilioConfig() {
   const fromNumber = normalizePhoneNumber(process.env.TWILIO_FROM_NUMBER || '');
   const configured = Boolean(accountSid && authToken && fromNumber);
   return { accountSid, authToken, fromNumber, configured };
+}
+
+// Optional server-side protected workspace account (env passcode overrides one-time claim)
+const getEnvAdminPasscode = (): string => (process.env.WORKSPACE_ADMIN_PASSCODE || '').trim();
+let claimedAccount: { username: string; saltHex: string; hashHex: string; claimedAt: string } | null = null;
+const activeSetupTokens = new Set<string>();
+
+function hashPasscode(passcode: string, saltHex?: string): { saltHex: string; hashHex: string } {
+  const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
+  const derived = crypto.scryptSync(passcode, salt, 32);
+  return { saltHex: salt.toString('hex'), hashHex: derived.toString('hex') };
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+function getSetupStatusPayload() {
+  const geminiConfigured = Boolean(getApiKey());
+  const twilio = getTwilioConfig();
+  const appUrlConfigured = Boolean((process.env.APP_URL || '').trim() && !String(process.env.APP_URL).includes('MY_APP_URL'));
+  const envPasscodeSet = Boolean(getEnvAdminPasscode());
+  const missingRequiredEnv = geminiConfigured ? [] : ['GEMINI_API_KEY'];
+
+  return {
+    geminiConfigured,
+    twilioConfigured: twilio.configured,
+    appUrlConfigured,
+    missingRequiredEnv,
+    optionalEnv: [
+      { name: 'APP_URL', configured: appUrlConfigured },
+      { name: 'WORKSPACE_ADMIN_PASSCODE', configured: envPasscodeSet },
+      { name: 'TWILIO_ACCOUNT_SID', configured: Boolean((process.env.TWILIO_ACCOUNT_SID || '').trim()) },
+      { name: 'TWILIO_AUTH_TOKEN', configured: Boolean((process.env.TWILIO_AUTH_TOKEN || '').trim()) },
+      { name: 'TWILIO_FROM_NUMBER', configured: Boolean((process.env.TWILIO_FROM_NUMBER || '').trim()) },
+    ],
+    protectedAccountConfigured: envPasscodeSet || Boolean(claimedAccount),
+    protectedAccountSource: envPasscodeSet ? 'env' : claimedAccount ? 'claimed' : 'none',
+  };
 }
 
 const ai = new GoogleGenAI({
@@ -472,6 +526,150 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/setup/status', (_req, res) => {
+  res.json(getSetupStatusPayload());
+});
+
+app.get('/api/download/:os', (req, res) => {
+  const os = parseInstallerOS(String(req.params.os || '').toLowerCase());
+  if (!os) {
+    res.status(400).json({ ok: false, error: 'Sistema operativo non supportato. Usa windows o macos.' });
+    return;
+  }
+  try {
+    const filename = getInstallerFilename(os);
+    const zipBuffer = buildInstallerZip(os, __dirname);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(zipBuffer);
+  } catch (err) {
+    console.error('Installer packaging error:', err);
+    res.status(500).json({ ok: false, error: 'Impossibile generare il pacchetto di installazione.' });
+  }
+});
+
+let cachedFxRates: {
+  rates: CurrencyRates;
+  source: 'live' | 'fallback';
+  updatedAt: string;
+  expiresAt: number;
+} | null = null;
+
+app.get('/api/currency/rates', async (_req, res) => {
+  const now = Date.now();
+  if (cachedFxRates && cachedFxRates.expiresAt > now) {
+    res.json({
+      base: 'USD',
+      priceUsd: BASE_PRICE_USD,
+      rates: cachedFxRates.rates,
+      source: cachedFxRates.source,
+      updatedAt: cachedFxRates.updatedAt,
+    });
+    return;
+  }
+
+  try {
+    const response = await fetch(
+      'https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR,GBP,CHF,CAD,AUD,JPY,BRL',
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!response.ok) throw new Error(`FX status ${response.status}`);
+    const data = (await response.json()) as { rates?: Record<string, unknown>; date?: string };
+    const rates = sanitizeRatesMap(data?.rates);
+    const updatedAt = typeof data?.date === 'string' ? data.date : new Date().toISOString().slice(0, 10);
+    cachedFxRates = {
+      rates,
+      source: 'live',
+      updatedAt,
+      expiresAt: now + 60 * 60 * 1000,
+    };
+    res.json({ base: 'USD', priceUsd: BASE_PRICE_USD, rates, source: 'live', updatedAt });
+  } catch {
+    const rates = getDefaultCurrencyRates();
+    const updatedAt = new Date().toISOString().slice(0, 10);
+    cachedFxRates = {
+      rates,
+      source: 'fallback',
+      updatedAt,
+      expiresAt: now + 10 * 60 * 1000,
+    };
+    res.json({ base: 'USD', priceUsd: BASE_PRICE_USD, rates, source: 'fallback', updatedAt });
+  }
+});
+
+app.post('/api/setup/account', (req, res) => {
+  if (getEnvAdminPasscode()) {
+    res.status(409).json({
+      ok: false,
+      error: 'WORKSPACE_ADMIN_PASSCODE è già impostato lato server e ha la priorità.',
+    });
+    return;
+  }
+  if (claimedAccount) {
+    res.status(409).json({
+      ok: false,
+      error: 'Account protetto già inizializzato in questa sessione server.',
+    });
+    return;
+  }
+  const username = typeof req.body?.username === 'string' ? req.body.username.trim().slice(0, 64) : '';
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  if (username.length < 2) {
+    res.status(400).json({ ok: false, error: 'Inserisci un nome utente di almeno 2 caratteri.' });
+    return;
+  }
+  if (passcode.length < 8) {
+    res.status(400).json({ ok: false, error: 'La password deve contenere almeno 8 caratteri.' });
+    return;
+  }
+  const hashed = hashPasscode(passcode);
+  claimedAccount = {
+    username,
+    saltHex: hashed.saltHex,
+    hashHex: hashed.hashHex,
+    claimedAt: new Date().toISOString(),
+  };
+  const token = crypto.randomBytes(32).toString('hex');
+  activeSetupTokens.add(token);
+  res.json({
+    ok: true,
+    username,
+    source: 'claimed',
+    token,
+    note: 'Hash scrypt salvato solo in memoria server. Per persistenza tra riavvii imposta WORKSPACE_ADMIN_PASSCODE in .env.',
+  });
+});
+
+app.post('/api/setup/verify', (req, res) => {
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  const envPass = getEnvAdminPasscode();
+  if (envPass) {
+    if (!safeEqualStrings(passcode, envPass)) {
+      res.status(401).json({ ok: false, error: 'Passcode non valido.' });
+      return;
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    activeSetupTokens.add(token);
+    res.json({ ok: true, source: 'env', token });
+    return;
+  }
+  if (!claimedAccount) {
+    res.status(404).json({ ok: false, error: 'Nessun account protetto configurato.' });
+    return;
+  }
+  const check = hashPasscode(passcode, claimedAccount.saltHex);
+  if (!safeEqualStrings(check.hashHex, claimedAccount.hashHex)) {
+    res.status(401).json({ ok: false, error: 'Password non valida.' });
+    return;
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  activeSetupTokens.add(token);
+  res.json({ ok: true, source: 'claimed', token });
+});
+
 app.get('/api/phone/status', (_req, res) => {
   const twilio = getTwilioConfig();
   res.json({
@@ -487,7 +685,7 @@ app.post('/api/phone/call', async (req, res) => {
   if (!isValidE164(to)) {
     res.status(400).json({
       ok: false,
-      error: 'Numero di telefono non valido. Usa il formato internazionale E.164 (es. +393292450020).',
+      error: 'Numero di telefono non valido. Usa il formato internazionale E.164 (es. +390000000000).',
     });
     return;
   }

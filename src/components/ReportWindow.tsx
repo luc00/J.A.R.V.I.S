@@ -247,7 +247,7 @@ export default function ReportWindow({
               type="tel"
               value={phoneNumber}
               onChange={(e) => onChangePhoneNumber(e.target.value)}
-              placeholder="+393292450020"
+              placeholder="+390000000000"
               aria-label="Numero di telefono per chiamate urgenti"
               className={`flex-1 rounded bg-white border px-2.5 py-1.5 text-slate-900 outline-none ${
                 phoneValid ? 'border-amber-300 focus:border-amber-500' : 'border-red-400 focus:border-red-500'
@@ -264,7 +264,7 @@ export default function ReportWindow({
           </div>
           {!phoneValid && (
             <p className="text-[10px] text-red-700">
-              Inserisci un numero in formato internazionale (es. +393292450020).
+              Inserisci un numero in formato internazionale (es. +390000000000).
             </p>
           )}
           {phoneCallFeedback && (

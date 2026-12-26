@@ -1,5 +1,5 @@
 import { useState, type ChangeEvent } from 'react';
-import { FolderPlus, Layout, X } from 'lucide-react';
+import { FolderPlus, Layout, RotateCcw, X } from 'lucide-react';
 import type { AdaSettings, ToolId } from '../types/ada';
 import { TOOL_DEFINITIONS } from '../utils/adaState';
 import { LIVE_MALE_VOICES, type LiveVoiceOption } from '../utils/voiceSelector';
@@ -26,6 +26,7 @@ interface SettingsWindowProps {
   onCreateProject: (name: string) => void;
   onSwitchProject: (name: string) => void;
   onMemoryUpload: (filename: string, content: string) => void;
+  onResetWorkspace?: () => void;
   onClose: () => void;
 }
 
@@ -51,6 +52,7 @@ export default function SettingsWindow({
   onCreateProject,
   onSwitchProject,
   onMemoryUpload,
+  onResetWorkspace,
   onClose,
 }: SettingsWindowProps) {
   const [newProjectName, setNewProjectName] = useState('');
@@ -343,6 +345,24 @@ export default function SettingsWindow({
           className="w-full text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded p-1.5 file:mr-2 file:py-1 file:px-2 file:rounded-full file:border-0 file:text-[10px] file:font-semibold file:bg-sky-100 file:text-sky-700 hover:file:bg-sky-200 cursor-pointer"
         />
       </div>
+
+      {onResetWorkspace && (
+        <div className="mt-5 pt-4 border-t border-slate-200">
+          <h3 className="text-red-700 font-bold mb-1.5 text-[11px] uppercase tracking-wider">
+            Clean Reset
+          </h3>
+          <p className="text-[10px] text-slate-500 mb-2 leading-snug">
+            Azzera tutti i dati salvati in questo browser e riavvia la procedura guidata di primo avvio.
+          </p>
+          <button
+            type="button"
+            onClick={onResetWorkspace}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold uppercase tracking-wider cursor-pointer transition-colors"
+          >
+            <RotateCcw size={12} /> Ripristina stato pulito
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

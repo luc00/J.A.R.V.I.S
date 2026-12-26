@@ -78,7 +78,7 @@ test('analyzeKnowledgeGaps flags missing critical info and updates completeness 
         addedAt: '2026-01-01T00:00:00.000Z',
       },
     ],
-    phoneNumber: '+393292450020',
+    phoneNumber: '+390001112222',
   });
 
   assert.ok(enrichedReport.completenessPercent > emptyReport.completenessPercent);
@@ -108,7 +108,7 @@ test('buildProfilePromptContext includes user facts and top missing gaps', () =>
     profile,
     facts,
     sources: [],
-    phoneNumber: '+393292450020',
+    phoneNumber: '+390001112222',
   });
   const ctx = buildProfilePromptContext(profile, facts, report);
   assert.ok(ctx.includes('Elena'));

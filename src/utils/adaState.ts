@@ -57,94 +57,13 @@ export const DEFAULT_SETTINGS: AdaSettings = {
   camera_flipped: false,
   cursor_sensitivity: 2.2,
   tool_permissions: { ...DEFAULT_TOOL_PERMISSIONS },
-  printers: [
-    {
-      name: 'Creality K1',
-      host: '10.0.0.142',
-      port: 7125,
-      type: 'moonraker',
-      camera_url: null,
-    },
-    {
-      name: 'Creality K1 SE',
-      host: '10.0.0.34',
-      port: 7125,
-      type: 'moonraker',
-      camera_url: null,
-    },
-  ],
-  kasa_devices: [
-    { ip: '10.0.0.49', alias: 'Right Room Light', model: 'KL135' },
-    { ip: '10.0.0.52', alias: 'Left Office Light', model: 'KL135' },
-    { ip: '10.0.0.83', alias: 'Right Office Light', model: 'KL135' },
-  ],
+  printers: [],
+  kasa_devices: [],
 };
 
-export const DEFAULT_KASA_DEVICES: KasaDevice[] = [
-  {
-    ip: '10.0.0.49',
-    alias: 'Right Room Light',
-    model: 'KL135',
-    is_on: true,
-    has_brightness: true,
-    brightness: 82,
-    has_color: true,
-    hsv: { h: 192, s: 85, v: 82 },
-  },
-  {
-    ip: '10.0.0.52',
-    alias: 'Left Office Light',
-    model: 'KL135',
-    is_on: true,
-    has_brightness: true,
-    brightness: 65,
-    has_color: true,
-    hsv: { h: 205, s: 45, v: 65 },
-  },
-  {
-    ip: '10.0.0.83',
-    alias: 'Right Office Light',
-    model: 'KL135',
-    is_on: false,
-    has_brightness: true,
-    brightness: 100,
-    has_color: true,
-    hsv: { h: 42, s: 30, v: 100 },
-  },
-];
+export const DEFAULT_KASA_DEVICES: KasaDevice[] = [];
 
-export const DEFAULT_PRINTERS: PrinterDevice[] = [
-  {
-    name: 'Creality K1',
-    host: '10.0.0.142',
-    port: 7125,
-    printer_type: 'moonraker',
-    camera_url: null,
-    status: {
-      state: 'idle',
-      progress_percent: 0,
-      temperatures: {
-        hotend: { current: 24, target: 0 },
-        bed: { current: 22, target: 0 },
-      },
-    },
-  },
-  {
-    name: 'Creality K1 SE',
-    host: '10.0.0.34',
-    port: 7125,
-    printer_type: 'moonraker',
-    camera_url: null,
-    status: {
-      state: 'idle',
-      progress_percent: 0,
-      temperatures: {
-        hotend: { current: 23, target: 0 },
-        bed: { current: 21, target: 0 },
-      },
-    },
-  },
-];
+export const DEFAULT_PRINTERS: PrinterDevice[] = [];
 
 export function requiresConfirmation(
   toolName: string,

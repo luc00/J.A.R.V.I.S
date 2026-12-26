@@ -11,8 +11,10 @@ import ClickRippleLayer from './components/ClickRippleLayer';
 import ConfirmationPopup from './components/ConfirmationPopup';
 import KasaWindow from './components/KasaWindow';
 import KnowledgeWindow, { type KnowledgeTab } from './components/KnowledgeWindow';
+import LandingPage, { type SelectedOS } from './components/LandingPage';
 import MemoryPrompt from './components/MemoryPrompt';
 import NeuralBrain3D from './components/NeuralBrain3D';
+import OnboardingWizard from './components/OnboardingWizard';
 import PrinterWindow from './components/PrinterWindow';
 import ReportWindow, {
   type PhoneBridgeStatus,
@@ -22,8 +24,6 @@ import SettingsWindow from './components/SettingsWindow';
 import ToolsModule from './components/ToolsModule';
 import TopAudioBar from './components/TopAudioBar';
 import {
-  DEFAULT_STARTER_APPOINTMENTS,
-  DEFAULT_STARTER_TASKS,
   formatAppointmentBriefing,
   generateExecutiveReport,
   getNextAppointment,
@@ -37,7 +37,6 @@ import { LoopGuard } from './features/jarvis_abilities/loopguard';
 import { classifyAction } from './features/jarvis_abilities/safety';
 import {
   buildBrainContextSummary,
-  DEFAULT_STARTER_SOURCES,
   MAX_BRAIN_NODES,
   searchAuthorizedSources,
   type BrainSourceNode,
@@ -62,6 +61,12 @@ import {
   formatToolResultsFallback,
   type ExecutedToolResult,
 } from './utils/toolReplyFallback';
+import {
+  DEFAULT_EMPTY_ONBOARDING,
+  isOnboardingComplete,
+  normalizeOnboardingConfig,
+  type OnboardingConfig,
+} from './utils/onboardingState';
 import { isValidE164, normalizePhoneNumber } from './utils/phoneBridge';
 import {
   CALM_MALE_TTS_CONFIG,
@@ -119,6 +124,7 @@ interface SavedWorkspace {
   knowledgeFacts?: KnowledgeFact[];
   subtitlesEnabled?: boolean;
   ttsEnabled?: boolean;
+  onboarding?: OnboardingConfig;
 }
 
 function makeDefaultProject(name: string): ProjectRecord {
@@ -144,20 +150,21 @@ function loadWorkspace(): SavedWorkspace {
     currentProject: 'default',
     kasaDevices: DEFAULT_KASA_DEVICES,
     printers: DEFAULT_PRINTERS,
-    brainSources: DEFAULT_STARTER_SOURCES,
-    appointments: DEFAULT_STARTER_APPOINTMENTS,
-    businessTasks: DEFAULT_STARTER_TASKS,
+    brainSources: [],
+    appointments: [],
+    businessTasks: [],
     callLogs: [],
-    userPhoneNumber: '+393292450020',
+    userPhoneNumber: '',
     userProfile: DEFAULT_USER_PROFILE,
     knowledgeFacts: [],
     subtitlesEnabled: true,
     ttsEnabled: false,
+    onboarding: DEFAULT_EMPTY_ONBOARDING,
     messages: [
       {
         id: 'boot-1',
         sender: 'ADA',
-        text: 'Buongiorno, signore. Ho già caricato la rete neurale, le fonti e l’agenda: dimmi pure da dove vogliamo partire. Se vuoi che ti conosca meglio, apri "Cosa sa J.A.R.V.I.S" qui sotto e completa le info che mi mancano.',
+        text: 'Buongiorno, signore. Il workspace è pulito e pronto: collega le tue fonti, configura il profilo o dimmi pure da dove vogliamo partire.',
         time: formatClockTime(),
       },
     ],
@@ -200,25 +207,17 @@ function loadWorkspace(): SavedWorkspace {
                 : m
             )
           : fallback.messages,
-      brainSources:
-        Array.isArray(parsed.brainSources) && parsed.brainSources.length > 0
-          ? parsed.brainSources
-          : DEFAULT_STARTER_SOURCES,
-      appointments: Array.isArray(parsed.appointments)
-        ? parsed.appointments
-        : DEFAULT_STARTER_APPOINTMENTS,
-      businessTasks: Array.isArray(parsed.businessTasks)
-        ? parsed.businessTasks
-        : DEFAULT_STARTER_TASKS,
+      brainSources: Array.isArray(parsed.brainSources) ? parsed.brainSources : [],
+      appointments: Array.isArray(parsed.appointments) ? parsed.appointments : [],
+      businessTasks: Array.isArray(parsed.businessTasks) ? parsed.businessTasks : [],
       callLogs: Array.isArray(parsed.callLogs) ? parsed.callLogs : [],
       userPhoneNumber:
-        typeof parsed.userPhoneNumber === 'string' && parsed.userPhoneNumber.trim().length > 0
-          ? parsed.userPhoneNumber
-          : '+393292450020',
+        typeof parsed.userPhoneNumber === 'string' ? parsed.userPhoneNumber.trim() : '',
       userProfile: normalizeUserProfile(parsed.userProfile),
       knowledgeFacts: Array.isArray(parsed.knowledgeFacts) ? parsed.knowledgeFacts : [],
       subtitlesEnabled: typeof parsed.subtitlesEnabled === 'boolean' ? parsed.subtitlesEnabled : true,
       ttsEnabled: typeof parsed.ttsEnabled === 'boolean' ? parsed.ttsEnabled : false,
+      onboarding: normalizeOnboardingConfig(parsed.onboarding),
     };
   } catch {
     return fallback;
@@ -257,21 +256,20 @@ export default function App() {
   const [kasaDevices, setKasaDevices] = useState<KasaDevice[]>(initial.kasaDevices);
   const [printers, setPrinters] = useState<PrinterDevice[]>(initial.printers);
   const [messages, setMessages] = useState<ChatMessage[]>(initial.messages);
-  const [brainSources, setBrainSources] = useState<BrainSourceNode[]>(
-    initial.brainSources ?? DEFAULT_STARTER_SOURCES
-  );
-  const [appointments, setAppointments] = useState<Appointment[]>(
-    initial.appointments ?? DEFAULT_STARTER_APPOINTMENTS
-  );
-  const [businessTasks, setBusinessTasks] = useState<BusinessTask[]>(
-    initial.businessTasks ?? DEFAULT_STARTER_TASKS
-  );
+  const [brainSources, setBrainSources] = useState<BrainSourceNode[]>(initial.brainSources ?? []);
+  const [appointments, setAppointments] = useState<Appointment[]>(initial.appointments ?? []);
+  const [businessTasks, setBusinessTasks] = useState<BusinessTask[]>(initial.businessTasks ?? []);
   const [callLogs, setCallLogs] = useState<PhoneCallEvent[]>(initial.callLogs ?? []);
-  const [userPhoneNumber, setUserPhoneNumber] = useState<string>(
-    initial.userPhoneNumber && initial.userPhoneNumber.trim().length > 0
-      ? initial.userPhoneNumber
-      : '+393292450020'
+  const [userPhoneNumber, setUserPhoneNumber] = useState<string>(initial.userPhoneNumber ?? '');
+  const [onboarding, setOnboarding] = useState<OnboardingConfig>(
+    initial.onboarding ?? DEFAULT_EMPTY_ONBOARDING
   );
+  const [showLanding, setShowLanding] = useState<boolean>(
+    () => !isOnboardingComplete(initial.onboarding)
+  );
+  const [selectedOS, setSelectedOS] = useState<SelectedOS | null>(null);
+  // Ephemeral session token kept in React memory only (never written to localStorage)
+  const [, setSessionToken] = useState<string | null>(null);
   const [userProfile, setUserProfile] = useState<UserKnowledgeProfile>(
     initial.userProfile ?? DEFAULT_USER_PROFILE
   );
@@ -459,6 +457,7 @@ export default function App() {
         knowledgeFacts: knowledgeFacts.slice(0, 120),
         subtitlesEnabled,
         ttsEnabled,
+        onboarding,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -480,6 +479,7 @@ export default function App() {
     knowledgeFacts,
     subtitlesEnabled,
     ttsEnabled,
+    onboarding,
   ]);
 
   // Responsive resize recentering
@@ -917,7 +917,7 @@ export default function App() {
       if (!normalized || !isValidE164(normalized)) {
         setPhoneCallFeedback({
           tone: 'error',
-          message: 'Inserisci un numero internazionale valido (es. +393292450020).',
+          message: 'Inserisci un numero internazionale valido (es. +390000000000).',
         });
         setCallLogs((prev) => [baseEvent, ...prev]);
         setActiveCall(baseEvent);
@@ -1703,9 +1703,55 @@ export default function App() {
   }, []);
 
   return (
-    <div className="h-screen w-screen bg-white text-slate-900 font-mono overflow-hidden flex flex-col relative selection:bg-sky-100 selection:text-slate-900">
+    <div
+      data-selected-os={selectedOS ?? ''}
+      className="h-screen w-screen bg-white text-slate-900 font-mono overflow-hidden flex flex-col relative selection:bg-sky-100 selection:text-slate-900"
+    >
       <ClickRippleLayer />
-      {isLocked && <AuthLock onUnlocked={() => setIsLocked(false)} />}
+      {showLanding && !isOnboardingComplete(onboarding) && (
+        <LandingPage
+          onAccess={() => setShowLanding(false)}
+          onSelectOS={(os) => {
+            setSelectedOS(os);
+            setShowLanding(false);
+          }}
+        />
+      )}
+      {!showLanding && !isOnboardingComplete(onboarding) && (
+        <OnboardingWizard
+          initialConfig={onboarding}
+          onComplete={(cfg, token) => {
+            setOnboarding(cfg);
+            if (token) setSessionToken(token);
+            const projSlug = sanitizeProjectName(cfg.workspaceName);
+            setProjects((prev) => ({
+              ...prev,
+              [projSlug]: prev[projSlug] ?? makeDefaultProject(cfg.workspaceName),
+            }));
+            setCurrentProject(projSlug);
+            setUserProfile((prev) => ({
+              ...prev,
+              preferredName: cfg.preferredAddress || 'signore',
+              companyName: cfg.workspaceName,
+              cityTimezone: cfg.cityTimezone,
+              email: cfg.email,
+              role: prev.role || cfg.ownerName,
+            }));
+            if (cfg.phoneNumber) {
+              setUserPhoneNumber(cfg.phoneNumber);
+            }
+            setMessages([
+              {
+                id: `boot-${Date.now()}`,
+                sender: 'ADA',
+                text: `Buongiorno, ${cfg.preferredAddress || 'signore'}. Ho inizializzato il workspace "${cfg.workspaceName}" completamente pulito. Quando vuoi puoi collegare le tue cartelle nelle Fonti oppure dirmi da dove iniziare.`,
+                time: formatClockTime(),
+              },
+            ]);
+          }}
+        />
+      )}
+      {isLocked && isOnboardingComplete(onboarding) && <AuthLock onUnlocked={() => setIsLocked(false)} />}
 
       {/* Hand Gesture Cursor */}
       {isVideoOn && isHandTrackingEnabled && (
@@ -1756,10 +1802,6 @@ export default function App() {
             onSelectNode={(node) => {
               setSelectedSourceId(node.id);
               pulseNodes([node.id]);
-              setShowSourcesWindow(true);
-              bringToFront('sources');
-            }}
-            onOpenSources={() => {
               setShowSourcesWindow(true);
               bringToFront('sources');
             }}
@@ -2362,6 +2404,42 @@ export default function App() {
               };
             });
             appendMessage('SYSTEM', `Uploaded memory "${filename}" into project ${currentProject}.`);
+          }}
+          onResetWorkspace={() => {
+            try {
+              localStorage.removeItem(STORAGE_KEY);
+              localStorage.removeItem('jarvisLiveVoice');
+              localStorage.removeItem('selectedMicId');
+              localStorage.removeItem('selectedSpeakerId');
+              localStorage.removeItem('selectedWebcamId');
+            } catch {
+              // Ignore storage errors
+            }
+            setSettings(DEFAULT_SETTINGS);
+            setProjects({ default: makeDefaultProject('default') });
+            setCurrentProject('default');
+            setKasaDevices([]);
+            setPrinters([]);
+            setBrainSources([]);
+            setAppointments([]);
+            setBusinessTasks([]);
+            setCallLogs([]);
+            setUserPhoneNumber('');
+            setUserProfile(DEFAULT_USER_PROFILE);
+            setKnowledgeFacts([]);
+            setSessionToken(null);
+            setSelectedOS(null);
+            setShowLanding(true);
+            setOnboarding(DEFAULT_EMPTY_ONBOARDING);
+            setShowSettings(false);
+            setMessages([
+              {
+                id: `boot-${Date.now()}`,
+                sender: 'ADA',
+                text: 'Workspace ripristinato allo stato pulito.',
+                time: formatClockTime(),
+              },
+            ]);
           }}
           onClose={() => setShowSettings(false)}
         />
